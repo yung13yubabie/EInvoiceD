@@ -29,7 +29,8 @@ pub fn data_dir() -> PathBuf {
             return d;
         }
     }
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    // never fall back to the shared temp folder: other programs can write there
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(exe_dir).unwrap_or_else(|| PathBuf::from("."));
     let d = base.join("EInvoiceDesk");
     let _ = std::fs::create_dir_all(&d);
     d

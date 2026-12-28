@@ -118,47 +118,53 @@ pub fn report(ds: &Dataset, subject: &str) -> SalesReport {
 
 #[derive(Clone, Debug)]
 pub struct Issue {
-    pub number: String, // invoice number, or empty for file-level
+    pub kind: &'static str, // 類別 for filtering
+    pub number: String,     // invoice number, or empty for file-level
     pub text: String,
+    pub idx: Option<usize>, // the invoice this is about
+    pub rel: Vec<usize>,    // invoices around it (跳號: the numbers before and after the gap)
 }
 
 /// Checks that apply to both 銷項 and 進項.
 pub fn checks(ds: &Dataset) -> Vec<Issue> {
-    let mut out: Vec<Issue> = ds.warnings.iter().map(|w| Issue { number: String::new(), text: w.clone() }).collect();
-    for v in &ds.invoices {
-        let mut say = |t: String| out.push(Issue { number: v.number.clone(), text: t });
+    let mut out: Vec<Issue> = ds.warnings.iter().map(|w| Issue { kind: "匯入", number: String::new(), text: w.clone(), idx: None, rel: vec![] }).collect();
+    for (i, v) in ds.invoices.iter().enumerate() {
+        let mut say = |kind: &'static str, t: String| out.push(Issue { kind, number: v.number.clone(), text: t, idx: Some(i), rel: vec![] });
         if v.sales_total != v.taxable + v.zero_rated + v.exempt {
-            say(format!("銷售額合計 {} 不等於應稅+零稅+免稅 {}", v.sales_total, v.taxable + v.zero_rated + v.exempt));
+            say("金額不符", format!("銷售額合計 {} 不等於應稅+零稅+免稅 {}", v.sales_total, v.taxable + v.zero_rated + v.exempt));
         }
         let b2c = tin::is_b2c_buyer(&v.buyer_id);
         if !(ds.kind == Kind::Sales && b2c && v.tax == 0) && v.sales_total + v.tax != v.total {
-            say(format!("銷售額 {} + 稅額 {} 不等於總計 {}", v.sales_total, v.tax, v.total));
+            say("金額不符", format!("銷售額 {} + 稅額 {} 不等於總計 {}", v.sales_total, v.tax, v.total));
         }
         if !b2c {
             let expect = round_div(v.taxable * 5, 100);
             let gap = (v.tax - expect).abs();
             if ds.kind == Kind::Sales && gap > 0 || gap > 1 {
-                say(format!("稅額 {} 和應稅銷售額×5% 的 {} 差 {}", v.tax, expect, v.tax - expect));
+                say("稅額不符", format!("稅額 {} 和應稅銷售額×5% 的 {} 差 {}", v.tax, expect, v.tax - expect));
             }
             let id = if ds.kind == Kind::Sales { &v.buyer_id } else { &v.seller_id };
             if !tin::checksum_ok(id) {
-                say(format!("統編 {id} 檢查碼不對"));
+                say("統編檢查碼", format!("統編 {id} 檢查碼不對"));
             }
         }
         if !v.lines.is_empty() {
             let sum: f64 = v.lines.iter().map(|l| l.amount).sum();
             let s = sum.round() as i64;
             if s != v.sales_total && s != v.total && (sum - v.sales_total as f64).abs() > 1.0 && (sum - v.total as f64).abs() > 1.0 {
-                say(format!("明細金額加總 {s} 對不上銷售額 {} 或總計 {}", v.sales_total, v.total));
+                say("明細不符", format!("明細金額加總 {s} 對不上銷售額 {} 或總計 {}", v.sales_total, v.total));
             }
         } else if !ds.detail.rows.is_empty() {
-            say("沒有明細".into());
+            say("沒有明細", "沒有明細".into());
         }
     }
     if ds.kind == Kind::Sales {
+        let pos: std::collections::HashMap<&str, usize> = ds.invoices.iter().enumerate().map(|(i, v)| (v.number.trim(), i)).collect();
         for (track, from, to) in gaps(ds) {
             let t = if from == to { format!("{track}{from:08} 不在檔案裡") } else { format!("{track}{from:08} 到 {track}{to:08} 共 {} 號不在檔案裡", to - from + 1) };
-            out.push(Issue { number: String::new(), text: format!("跳號：{t}（可能作廢、空白未使用或沒匯出，要回平台查）") });
+            let rel = [format!("{track}{:08}", from - 1), format!("{track}{:08}", to + 1)].iter().filter_map(|n| pos.get(n.as_str()).copied()).collect();
+            let number = if from == to { format!("{track}{from:08}") } else { format!("{track}{from:08}～{to:08}") };
+            out.push(Issue { kind: "跳號", number, text: format!("{t}（可能作廢、空白未使用或沒匯出，要回平台查）"), idx: None, rel });
         }
     }
     out

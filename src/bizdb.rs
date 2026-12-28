@@ -134,15 +134,19 @@ impl BizDb {
             industries.insert(c, get_str(&mut d).map_err(bad)?);
         }
         let n = get_u32(&mut d).map_err(bad)? as usize;
-        let mut recs = Vec::with_capacity(n);
-        let mut names = String::with_capacity(n * 30);
+        // the count comes from the file: don't trust it for allocation (Taiwan has under 2 million)
+        let mut recs = Vec::with_capacity(n.min(4_000_000));
+        let mut names = String::with_capacity(n.min(4_000_000) * 30);
         for _ in 0..n {
             let id = get_u32(&mut d).map_err(bad)?;
             let name = get_str(&mut d).map_err(bad)?;
             let mut k = [0u8; 1];
             d.read_exact(&mut k).map_err(bad)?;
+            if k[0] > 4 {
+                return Err("統編資料庫檔壞了：行業數不對".into());
+            }
             let mut ind = [0u32; 4];
-            for j in 0..(k[0] as usize).min(4) {
+            for j in 0..k[0] as usize {
                 ind[j] = get_u32(&mut d).map_err(bad)?;
             }
             let off = names.len() as u32;
@@ -160,14 +164,14 @@ impl BizDb {
         let mut db = if is_zip {
             let mut z = zip::ZipArchive::new(f).map_err(|e| format!("壓縮檔打不開：{e}"))?;
             let idx = (0..z.len())
-                .find(|&i| z.by_index(i).map(|e| e.name().to_lowercase().ends_with(".csv")).unwrap_or(false))
+                .find(|&i| z.by_index(i).map(|e| e.name().is_ok_and(|n| n.to_lowercase().ends_with(".csv"))).unwrap_or(false))
                 .ok_or("壓縮檔裡沒有 CSV")?;
             let entry = z.by_index(idx).map_err(|e| e.to_string())?;
             from_reader(BufReader::with_capacity(1 << 20, entry), &mut progress)?
         } else {
             from_reader(BufReader::with_capacity(1 << 20, f), &mut progress)?
         };
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().date().to_string();
         db.source = format!("{file_name}（{today} 匯入）");
         Ok(db)
     }
@@ -295,6 +299,24 @@ fn parse_csv<R: Read>(r: R, progress: &mut impl FnMut(usize)) -> Result<BizDb, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crafted_file_does_not_blow_up() {
+        use std::io::Write;
+        // header says 4 billion records but the stream ends at once
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u16.to_le_bytes()); // source ""
+        body.extend_from_slice(&0u32.to_le_bytes()); // no industries
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&body).unwrap();
+        let mut f = MAGIC.to_vec();
+        f.extend(e.finish().unwrap());
+        let p = std::env::temp_dir().join("eid_crafted.bin");
+        std::fs::write(&p, f).unwrap();
+        assert!(super::BizDb::load(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
     use super::*;
     #[test]
     fn csv_roundtrip() {

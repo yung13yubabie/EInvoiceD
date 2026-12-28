@@ -79,8 +79,14 @@ impl App {
                         self.ticked.insert((s.next() % n as u64) as usize);
                     }
                 }
-                17 => self.p_filter = [None, Some(Cat::Yes), Some(Cat::No), Some(Cat::Manual)][(s.next() % 4) as usize],
-                18 => self.sales_filter = [SalesFilter::All, SalesFilter::B2b, SalesFilter::B2c, SalesFilter::Excluded][(s.next() % 4) as usize],
+                17 => match [None, Some(Cat::Yes), Some(Cat::No), Some(Cat::Manual)][(s.next() % 4) as usize] {
+                    None => self.pcf.clear_col("判斷"),
+                    Some(c) => self.pcf.set_only("判斷", [c.label().to_string()]),
+                },
+                18 => match s.next() % 4 {
+                    0 => self.scf.clear(),
+                    n => self.scf.set_only("計入", [["一般", "B2C", "不計入"][n as usize - 1].to_string()]),
+                },
                 19 if s.actions % 40 == 0 => {
                     // re-import the same files: must not grow anything
                     let f = s.files.clone();

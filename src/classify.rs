@@ -66,28 +66,53 @@ const SERVICE: [&str; 12] = ["勞務費", "租金支出", "修繕費", "水電�
 /// What the seller's 行業 says (via 統編資料庫, else the seller's name).
 /// The bool says whether the hit was the seller's main 行業 (or its name).
 fn seller_view(v: &Invoice, db: Option<&BizDb>, r: &Rules) -> (Option<Cat>, String, String, bool) {
+    // every registered trade counts, plus the seller's name; each gets its own verdict
     let mut texts: Vec<(String, String)> = Vec::new(); // (text, label for the reason)
-    if let Some(e) = db.and_then(|d| d.get(&v.seller_id)) {
+    let entry = db.and_then(|d| d.get(&v.seller_id));
+    if let Some(e) = &entry {
         for (code, name) in &e.industries {
-            texts.push((name.to_string(), format!("行業 {code} {name}")));
+            texts.push((name.to_string(), format!("{code} {name}")));
         }
     }
+    let n_ind = texts.len();
     texts.push((v.seller_name.clone(), format!("賣方名稱「{}」", v.seller_name)));
-    for (list, cat) in [(&r.seller_no, Cat::No), (&r.seller_manual, Cat::Manual), (&r.seller_yes, Cat::Yes)] {
-        for (k, (t, label)) in texts.iter().enumerate() {
+    let mut verdicts: Vec<(usize, Cat, String, String)> = Vec::new(); // (text index, cat, reason, account)
+    for (k, (t, _)) in texts.iter().enumerate() {
+        for (list, cat) in [(&r.seller_no, Cat::No), (&r.seller_manual, Cat::Manual), (&r.seller_yes, Cat::Yes)] {
             if let Some(hit) = rules::find(list, t) {
-                let why = if hit.reason.is_empty() { format!("{label}看起來是營業用") } else { format!("{label}：{}", hit.reason) };
-                return (Some(cat), why, hit.account.clone(), k == 0 || k == texts.len() - 1);
+                verdicts.push((k, cat, hit.reason.clone(), hit.account.clone()));
+                break;
             }
         }
     }
-    let known = db.is_some_and(|d| d.get(&v.seller_id).is_some());
+    let all_trades = || {
+        if n_ind > 1 {
+            let list: Vec<String> = texts[..n_ind]
+                .iter()
+                .enumerate()
+                .map(|(k, (_, lab))| match verdicts.iter().find(|x| x.0 == k) {
+                    Some((_, c, _, _)) => format!("{lab}（{}）", c.label()),
+                    None => lab.clone(),
+                })
+                .collect();
+            format!("；登記行業 {n_ind} 項：{}", list.join("、"))
+        } else {
+            String::new()
+        }
+    };
+    let pick = [Cat::No, Cat::Manual, Cat::Yes].into_iter().find_map(|c| verdicts.iter().find(|x| x.1 == c));
+    if let Some((k, cat, why, acct)) = pick {
+        let label = if *k < n_ind { format!("行業 {}", texts[*k].1) } else { texts[*k].1.clone() };
+        let why = if why.is_empty() { format!("{label}看起來是營業用") } else { format!("{label}：{why}") };
+        // 不能扣 from any trade wins, then 人工, then 可扣 (leaning 不能扣 goes to 不能扣)
+        return (Some(*cat), format!("{why}{}", all_trades()), acct.clone(), false);
+    }
     let why = if db.is_none_or(|d| d.is_empty()) {
         "還沒匯入統編資料庫，賣方名稱也看不出行業".to_string()
-    } else if !known {
+    } else if entry.is_none() {
         format!("統編資料庫查不到賣方 {}", v.seller_id)
     } else {
-        "賣方行業看不出能不能扣".to_string()
+        format!("賣方行業看不出能不能扣{}", all_trades())
     };
     (None, why, String::new(), false)
 }

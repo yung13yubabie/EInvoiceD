@@ -31,10 +31,10 @@ pub fn excel_serial_to_text(v: f64) -> String {
     let days = v.floor() as i64;
     let secs = ((v - v.floor()) * 86400.0).round() as i64;
     // serial 25569 = 1970-01-01
-    let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-    let Some(d) = base.checked_add_signed(chrono::Duration::days(days - 25569)) else { return v.to_string() };
+    let base = jiff::civil::date(1970, 1, 1);
+    let Ok(d) = base.checked_add(jiff::Span::new().days(days - 25569)) else { return v.to_string() };
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if secs == 0 { d.format("%Y-%m-%d").to_string() } else { format!("{} {:02}:{:02}:{:02}", d.format("%Y-%m-%d"), h, m, s) }
+    if secs == 0 { d.to_string() } else { format!("{d} {h:02}:{m:02}:{s:02}") }
 }
 
 fn sheet_from_rows(name: &str, rows: Vec<Vec<String>>, must: &str) -> Option<Sheet> {
@@ -224,4 +224,14 @@ pub fn merge(a: &Dataset, b: &Dataset, subject: &str) -> Result<Dataset, String>
         ds.warnings.push(format!("「{}」有 {skipped} 張發票已經匯入過，沒有重複加入", b.file_name));
     }
     Ok(ds)
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn excel_serial() {
+        assert_eq!(super::excel_serial_to_text(25569.0), "1970-01-01");
+        assert_eq!(super::excel_serial_to_text(46000.5), "2025-12-09 12:00:00");
+        assert_eq!(super::excel_serial_to_text(46361.0), "2026-12-05");
+    }
 }

@@ -27,7 +27,7 @@ fn log_path() -> PathBuf {
 
 pub fn log_error(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(f, "[{now}] {msg}");
     }
 }
