@@ -1,0 +1,314 @@
+//! 進項判斷：可扣 / 不能扣 / 人工判斷，加成本或費用。
+//! 一張發票只要有一個品項不能扣，整張不能扣。
+
+use crate::bizdb::BizDb;
+use crate::model::*;
+use crate::rules::{self, Rules};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub enum Cat {
+    Yes,
+    No,
+    Manual,
+}
+
+impl Cat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Cat::Yes => "可扣",
+            Cat::No => "不能扣",
+            Cat::Manual => "人工判斷",
+        }
+    }
+    pub const ALL: [Cat; 3] = [Cat::Yes, Cat::No, Cat::Manual];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Nature {
+    Cost,
+    Expense,
+    Asset,
+}
+
+impl Nature {
+    pub fn label(self) -> &'static str {
+        match self {
+            Nature::Cost => "成本",
+            Nature::Expense => "費用",
+            Nature::Asset => "固定資產",
+        }
+    }
+    pub const ALL: [Nature; 3] = [Nature::Cost, Nature::Expense, Nature::Asset];
+}
+
+#[derive(Clone, Debug)]
+pub struct LineJudge {
+    pub cat: Option<Cat>, // None = not judged (zero amount or discount line)
+    pub reason: String,
+    pub nature: Nature,
+    pub account: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Judge {
+    /// false when the invoice is filtered out (not the subject's, not 開立已確認)
+    pub included: bool,
+    pub cat: Cat,
+    pub reason: String,
+    pub nature: Nature,
+    pub account: String,
+    pub lines: Vec<LineJudge>,
+}
+
+const SERVICE: [&str; 12] = ["勞務費", "租金支出", "修繕費", "水電瓦斯費", "郵電費", "廣告費", "運費", "書報雜誌", "旅費", "交通費", "伙食費", "交際費"];
+
+/// What the seller's 行業 says (via 統編資料庫, else the seller's name).
+/// The bool says whether the hit was the seller's main 行業 (or its name).
+fn seller_view(v: &Invoice, db: Option<&BizDb>, r: &Rules) -> (Option<Cat>, String, String, bool) {
+    let mut texts: Vec<(String, String)> = Vec::new(); // (text, label for the reason)
+    if let Some(e) = db.and_then(|d| d.get(&v.seller_id)) {
+        for (code, name) in &e.industries {
+            texts.push((name.to_string(), format!("行業 {code} {name}")));
+        }
+    }
+    texts.push((v.seller_name.clone(), format!("賣方名稱「{}」", v.seller_name)));
+    for (list, cat) in [(&r.seller_no, Cat::No), (&r.seller_manual, Cat::Manual), (&r.seller_yes, Cat::Yes)] {
+        for (k, (t, label)) in texts.iter().enumerate() {
+            if let Some(hit) = rules::find(list, t) {
+                let why = if hit.reason.is_empty() { format!("{label}看起來是營業用") } else { format!("{label}：{}", hit.reason) };
+                return (Some(cat), why, hit.account.clone(), k == 0 || k == texts.len() - 1);
+            }
+        }
+    }
+    let known = db.is_some_and(|d| d.get(&v.seller_id).is_some());
+    let why = if db.is_none_or(|d| d.is_empty()) {
+        "還沒匯入統編資料庫，賣方名稱也看不出行業".to_string()
+    } else if !known {
+        format!("統編資料庫查不到賣方 {}", v.seller_id)
+    } else {
+        "賣方行業看不出能不能扣".to_string()
+    };
+    (None, why, String::new(), false)
+}
+
+fn is_vague(name: &str, r: &Rules) -> bool {
+    let n = name.trim();
+    n.chars().count() <= 1 || n.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation()) || r.vague.iter().any(|w| !w.is_empty() && n.contains(w.as_str()))
+}
+
+fn subject_industry(db: Option<&BizDb>, subject: &str) -> Vec<String> {
+    db.and_then(|d| d.get(subject)).map(|e| e.industries.iter().map(|(c, _)| c[..4].to_string()).collect()).unwrap_or_default()
+}
+
+pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge {
+    let mut j = Judge { included: true, cat: Cat::Manual, reason: String::new(), nature: Nature::Expense, account: String::new(), lines: Vec::new() };
+    if v.status != crate::sales::OK_STATUS {
+        j.included = false;
+        j.reason = format!("狀態「{}」，不計入", v.status);
+        return j;
+    }
+    if !subject.is_empty() && v.buyer_id.trim() != subject {
+        j.included = false;
+        j.reason = format!("買方統編 {} 不是主體 {subject}", v.buyer_id);
+        return j;
+    }
+    let seller = seller_view(v, db, r);
+    // a seller that also sells goods (retail, wholesale, online shops) can't vouch for a product by its trade
+    let seller_sells_goods = db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| {
+        e.industries.iter().any(|(_, n)| ["零售", "批發", "購物", "百貨", "郵購", "拍賣", "量販", "製造"].iter().any(|w| n.contains(w)))
+    });
+    let subj_ind = subject_industry(db, subject);
+    let seller_same_trade = !subj_ind.is_empty()
+        && db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| e.industries.iter().any(|(c, _)| subj_ind.contains(&c[..4].to_string())));
+    // judge each line
+    for l in &v.lines {
+        let name = l.name.trim();
+        let mut lj = LineJudge { cat: None, reason: String::new(), nature: Nature::Expense, account: String::new() };
+        if l.amount <= 0.0 {
+            lj.reason = if l.amount < 0.0 { "折扣或退貨列，不單獨判斷".into() } else { "金額 0，不單獨判斷".into() };
+            j.lines.push(lj);
+            continue;
+        }
+        if let Some(h) = rules::find(&r.item_no, name) {
+            lj.cat = Some(Cat::No);
+            lj.reason = format!("品名有「{}」：{}", h.kw, h.reason);
+            lj.account = h.account.clone();
+        } else if let Some(h) = rules::find(&r.item_manual, name) {
+            lj.cat = Some(Cat::Manual);
+            lj.reason = format!("品名有「{}」：{}", h.kw, h.reason);
+            lj.account = h.account.clone();
+        } else if let Some(h) = rules::find(&r.item_yes, name) {
+            lj.cat = Some(Cat::Yes);
+            lj.reason = format!("品名有「{}」，營業用", h.kw);
+            lj.account = h.account.clone();
+        } else {
+            let vague = is_vague(name, r);
+            let lead = if vague { format!("品名「{name}」很模糊") } else { format!("品名「{name}」沒有對到規則") };
+            // a seller that "looks fine" only vouches for its own services; a specific product it sells could be personal
+            let goods_from_ok_seller = !vague && seller.0 == Some(Cat::Yes) && (!SERVICE.contains(&seller.2.as_str()) || seller_sells_goods);
+            match &seller.0 {
+                Some(_) if goods_from_ok_seller => {
+                    lj.cat = Some(Cat::Manual);
+                    lj.reason = format!("{lead}，賣方（{}）也賣一般商品，要看是不是公司用", seller.1.split('看').next().unwrap_or(&seller.1));
+                    lj.account = seller.2.clone();
+                }
+                Some(c) => {
+                    lj.cat = Some(*c);
+                    lj.reason = format!("{lead}，查賣方：{}", seller.1);
+                    lj.account = seller.2.clone();
+                }
+                None => {
+                    lj.cat = Some(Cat::Manual);
+                    lj.reason = format!("{lead}，{}", seller.1);
+                }
+            }
+        }
+        // 成本 / 費用 / 固定資產
+        let untaxed = if v.tax > 0 && (l.amount - v.total as f64).abs() < 1.0 { l.amount * 100.0 / 105.0 } else { l.amount };
+        let service = SERVICE.contains(&lj.account.as_str());
+        if untaxed >= r.asset_threshold as f64 && lj.cat != Some(Cat::No) && !service {
+            lj.nature = Nature::Asset;
+        } else if r.cost.iter().any(|k| !k.is_empty() && name.contains(k.as_str())) || seller_same_trade {
+            lj.nature = Nature::Cost;
+        }
+        j.lines.push(lj);
+    }
+    // invoice level
+    let judged: Vec<(usize, &LineJudge)> = j.lines.iter().enumerate().filter(|(_, l)| l.cat.is_some()).collect();
+    let mut cat;
+    if judged.is_empty() {
+        // no usable lines: go by the seller
+        cat = seller.0.unwrap_or(Cat::Manual);
+        j.reason = if v.lines.is_empty() { format!("沒有明細，查賣方：{}", seller.1) } else { format!("明細都是 0 或折扣，查賣方：{}", seller.1) };
+        j.account = seller.2.clone();
+    } else if let Some((i, l)) = judged.iter().find(|(_, l)| l.cat == Some(Cat::No)) {
+        cat = Cat::No;
+        let n = judged.iter().filter(|(_, l)| l.cat == Some(Cat::No)).count();
+        let extra = if n > 1 { format!("（共 {n} 項不能扣）") } else { String::new() };
+        j.reason = format!("第 {} 項「{}」{}{extra}，整張不能扣", i + 1, v.lines[*i].name.trim(), strip_name(&l.reason));
+        j.account = l.account.clone();
+    } else if let Some((i, l)) = judged.iter().find(|(_, l)| l.cat == Some(Cat::Manual)) {
+        cat = Cat::Manual;
+        j.reason = format!("第 {} 項「{}」{}", i + 1, v.lines[*i].name.trim(), strip_name(&l.reason));
+        j.account = l.account.clone();
+    } else {
+        cat = Cat::Yes;
+        j.reason = if judged.len() == 1 { judged[0].1.reason.clone() } else { format!("{} 個品項都判斷可扣", judged.len()) };
+    }
+    // the platform's 買受人註記 (the buyer's own choice on the platform)
+    let mark = v.buyer_mark.trim();
+    if mark.contains("不得") {
+        cat = Cat::No;
+        j.reason = format!("平台買受人註記「{mark}」");
+    } else if mark.contains("得抵扣") {
+        if cat == Cat::No && r.mark_conflict_to_manual {
+            cat = Cat::Manual;
+            j.reason = format!("平台已註記「{mark}」，但{}，要確認", j.reason);
+        } else if cat == Cat::Manual {
+            cat = Cat::Yes;
+            j.reason = format!("平台已註記「{mark}」（規則原本要人工判斷：{}）", j.reason);
+        }
+    }
+    if v.tax == 0 && cat == Cat::Yes {
+        cat = Cat::No;
+        j.reason = "這張沒有營業稅額，沒有稅可扣".into();
+    }
+    j.cat = cat;
+    // invoice nature and account: the biggest line wins; any asset line or asset mark makes it 固定資產
+    if mark.contains("固定資產") || j.lines.iter().any(|l| l.nature == Nature::Asset) {
+        j.nature = Nature::Asset;
+    } else {
+        let mut best: Option<(f64, &LineJudge)> = None;
+        for (l, lj) in v.lines.iter().zip(&j.lines) {
+            if lj.cat.is_some() && best.is_none_or(|(a, _)| l.amount > a) {
+                best = Some((l.amount, lj));
+            }
+        }
+        if let Some((_, lj)) = best {
+            j.nature = lj.nature;
+            if j.account.is_empty() {
+                j.account = lj.account.clone();
+            }
+        } else if seller_same_trade {
+            j.nature = Nature::Cost;
+        }
+    }
+    if j.nature == Nature::Asset {
+        j.account = "固定資產（待確認）".into();
+    }
+    j
+}
+
+fn strip_name(reason: &str) -> String {
+    // line reasons start with 品名有「x」 / 品名「x」; at invoice level the item is named already
+    if let Some(rest) = reason.strip_prefix("品名有") {
+        return format!("有{rest}");
+    }
+    if let Some(p) = reason.find('」') {
+        if reason.starts_with("品名「") {
+            return reason[p + '」'.len_utf8()..].to_string();
+        }
+    }
+    reason.to_string()
+}
+
+/// Tax that counts as deductible for an invoice in this category.
+pub fn deductible_tax(v: &Invoice, cat: Cat) -> i64 {
+    if cat == Cat::Yes { v.tax } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn inv(seller: &str, lines: &[(&str, f64)]) -> Invoice {
+        let total: f64 = lines.iter().map(|l| l.1).sum();
+        let sales = (total / 1.05).round() as i64;
+        Invoice {
+            number: "AB00000001".into(),
+            status: "開立已確認".into(),
+            date: "2026-12-01 10:00:00".into(),
+            buyer_id: "04595257".into(),
+            seller_id: "12345675".into(),
+            seller_name: seller.into(),
+            sales_total: sales,
+            taxable: sales,
+            tax: total as i64 - sales,
+            total: total as i64,
+            lines: lines.iter().enumerate().map(|(i, (n, a))| Line { row: i, name: n.to_string(), amount: *a, qty: 1.0, price: *a, ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn three_ways() {
+        let r = Rules::default();
+        let j = judge(&inv("範例文具行", &[("A4 影印紙", 500.0), ("原子筆", 100.0)]), "04595257", None, &r);
+        assert_eq!(j.cat, Cat::Yes, "{}", j.reason);
+        // one bad line spoils the invoice
+        let j = judge(&inv("某超商", &[("A4 影印紙", 500.0), ("拿鐵咖啡", 60.0)]), "04595257", None, &r);
+        assert_eq!(j.cat, Cat::No);
+        assert!(j.reason.contains("拿鐵"), "{}", j.reason);
+        // vague item at a department store -> manual
+        let j = judge(&inv("某某百貨股份有限公司", &[("該樓活動", 3555.0)]), "04595257", None, &r);
+        assert_eq!(j.cat, Cat::Manual, "{}", j.reason);
+        // vague item at a restaurant -> leans to 不能扣
+        let j = judge(&inv("某某餐廳", &[("商品", 800.0)]), "04595257", None, &r);
+        assert_eq!(j.cat, Cat::No);
+        // not the subject's -> filtered out
+        let mut x = inv("範例文具行", &[("A4", 500.0)]);
+        x.buyer_id = "12345675".into();
+        assert!(!judge(&x, "04595257", None, &r).included);
+        // discount lines do not decide
+        let j = judge(&inv("範例文具行", &[("碳粉匣", 3000.0), ("會員折扣", -100.0), ("贈品", 0.0)]), "04595257", None, &r);
+        assert_eq!(j.cat, Cat::Yes, "{}", j.reason);
+        // big single item -> 固定資產
+        let j = judge(&inv("某電腦公司", &[("伺服器主機", 210000.0)]), "04595257", None, &r);
+        assert_eq!(j.nature, Nature::Asset);
+        // platform mark conflict
+        let mut m = inv("某餐廳", &[("便當", 1000.0)]);
+        m.buyer_mark = "得抵扣之進貨及費用".into();
+        assert_eq!(judge(&m, "04595257", None, &r).cat, Cat::Manual);
+        m.buyer_mark = "不得抵扣之進貨及費用".into();
+        assert_eq!(judge(&inv("範例文具行", &[("A4", 500.0)]), "04595257", None, &r).cat, Cat::Yes);
+    }
+}

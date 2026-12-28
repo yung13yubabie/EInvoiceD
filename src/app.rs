@@ -1,0 +1,1254 @@
+//! The window: 銷項彙總、進項判斷（可手動移動）、檢核、統編查詢、判斷規則。
+
+use crate::bizdb::BizDb;
+use crate::classify::{self, Cat, Judge, Nature};
+use crate::config::{self, APP_NAME, Config};
+use crate::export;
+use crate::import;
+use crate::model::*;
+use crate::rules::{self, Rules};
+use crate::sales::{self, Issue, SalesReport, Totals};
+use crate::style::{self, Toast, ic};
+use eframe::egui::{self, Align, Key, Layout, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
+
+#[cfg(feature = "soak")]
+mod soak;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Override {
+    cat: Option<Cat>,
+    nature: Option<Nature>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Overrides {
+    map: HashMap<String, Override>,
+}
+
+impl Overrides {
+    fn path() -> PathBuf {
+        config::data_dir().join("manual.json")
+    }
+    fn load() -> Overrides {
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::path(), s);
+        }
+    }
+    fn key(subject: &str, number: &str) -> String {
+        format!("{subject}|{number}")
+    }
+}
+
+struct Loaded {
+    ds: Dataset,
+    issues: Vec<Issue>,
+    sales: Option<SalesReport>,
+    judges: Vec<Judge>,
+}
+
+/// Rule result plus any manual move, cached until something changes.
+#[derive(Clone)]
+struct FinalRow {
+    cat: Cat,
+    nature: Nature,
+    moved: bool,
+    note: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Sales,
+    Purchase,
+    Checks,
+    BizDb,
+    Rules,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SalesFilter {
+    All,
+    B2b,
+    B2c,
+    Excluded,
+}
+
+enum DbMsg {
+    Progress(usize),
+    Done(Result<BizDb, String>, bool),
+}
+
+struct RuleText {
+    item_no: String,
+    item_manual: String,
+    item_yes: String,
+    vague: String,
+    seller_no: String,
+    seller_manual: String,
+    seller_yes: String,
+    cost: String,
+    threshold: String,
+}
+
+impl RuleText {
+    fn from(r: &Rules) -> RuleText {
+        RuleText {
+            item_no: rules::to_text(&r.item_no),
+            item_manual: rules::to_text(&r.item_manual),
+            item_yes: rules::to_text(&r.item_yes),
+            vague: r.vague.join(" "),
+            seller_no: rules::to_text(&r.seller_no),
+            seller_manual: rules::to_text(&r.seller_manual),
+            seller_yes: rules::to_text(&r.seller_yes),
+            cost: r.cost.join(" "),
+            threshold: r.asset_threshold.to_string(),
+        }
+    }
+}
+
+pub struct App {
+    cfg: Config,
+    sales_ds: Option<Loaded>,
+    purchase_ds: Option<Loaded>,
+    overrides: Overrides,
+    finals: Vec<FinalRow>,
+    rules: Rules,
+    rule_text: RuleText,
+    rules_conflict: bool,
+    db: Option<Arc<BizDb>>,
+    db_rx: Option<Receiver<DbMsg>>,
+    db_progress: usize,
+    db_query: String,
+    db_hits: (String, Vec<(String, String, String)>), // (query, results) so a search runs once per query
+    tab: Tab,
+    sales_filter: SalesFilter,
+    p_filter: Option<Cat>,
+    p_search: String,
+    s_search: String,
+    selected: Option<usize>,
+    ticked: HashSet<usize>,
+    toasts: Vec<Toast>,
+    font_missing: bool,
+    #[cfg(feature = "soak")]
+    soak: Option<soak::Soak>,
+}
+
+fn rules_path() -> PathBuf {
+    config::data_dir().join("rules.json")
+}
+fn bizdb_path() -> PathBuf {
+    config::data_dir().join("統編資料庫.bin")
+}
+
+/// A database shipped next to the exe is used until the user imports their own.
+fn bundled_bizdb() -> Option<PathBuf> {
+    let p = config::exe_dir()?.join("統編資料庫.bin");
+    p.exists().then_some(p)
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, renderer: String, via_fallback: bool) -> App {
+        let mut cfg = Config::load();
+        if via_fallback {
+            cfg.renderer = Some(renderer);
+            cfg.save();
+        }
+        let font_missing = crate::fonts::install(&cc.egui_ctx, cfg.font_path.as_deref()).is_none();
+        style::apply(&cc.egui_ctx, cfg.dark);
+        if (cfg.zoom - 1.0).abs() > 0.01 && cfg.zoom > 0.3 {
+            cc.egui_ctx.set_zoom_factor(cfg.zoom);
+        }
+        let rules = Rules::load(&rules_path());
+        let mut app = App {
+            rule_text: RuleText::from(&rules),
+            rules_conflict: rules.mark_conflict_to_manual,
+            rules,
+            cfg,
+            sales_ds: None,
+            purchase_ds: None,
+            overrides: Overrides::load(),
+            finals: Vec::new(),
+            db: None,
+            db_rx: None,
+            db_progress: 0,
+            db_query: String::new(),
+            db_hits: (String::new(), Vec::new()),
+            tab: Tab::Sales,
+            sales_filter: SalesFilter::All,
+            p_filter: None,
+            p_search: String::new(),
+            s_search: String::new(),
+            selected: None,
+            ticked: HashSet::new(),
+            toasts: Vec::new(),
+            font_missing,
+            #[cfg(feature = "soak")]
+            soak: soak::Soak::from_env(),
+        };
+        if app.font_missing {
+            app.warn("找不到中文字型，中文可能顯示成方塊。可在 exe 旁的 fonts 資料夾放一個 .ttf 或 .ttc。");
+        }
+        if bizdb_path().exists() {
+            app.load_db_in_background(bizdb_path(), false);
+        } else if let Some(p) = bundled_bizdb() {
+            app.load_db_in_background(p, false);
+        }
+        for f in files {
+            app.import_path(&f);
+        }
+        app
+    }
+
+    fn toast(&mut self, t: impl Into<String>) {
+        self.toasts.push(Toast { text: t.into(), warn: false, born: Instant::now() });
+    }
+    fn warn(&mut self, t: impl Into<String>) {
+        self.toasts.push(Toast { text: t.into(), warn: true, born: Instant::now() });
+    }
+
+    fn subject(&self) -> String {
+        self.cfg.subject.trim().to_string()
+    }
+
+    fn load_db_in_background(&mut self, path: PathBuf, import: bool) {
+        let (tx, rx) = channel();
+        self.db_rx = Some(rx);
+        self.db_progress = 0;
+        std::thread::spawn(move || {
+            let r = if import {
+                let t2 = tx.clone();
+                BizDb::import(&path, move |n| {
+                    let _ = t2.send(DbMsg::Progress(n));
+                })
+            } else {
+                BizDb::load(&path)
+            };
+            let _ = tx.send(DbMsg::Done(r, import));
+        });
+    }
+
+    fn poll_db(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.db_rx else { return };
+        let mut done = None;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                DbMsg::Progress(n) => self.db_progress = n,
+                DbMsg::Done(r, imported) => done = Some((r, imported)),
+            }
+        }
+        let Some((r, imported)) = done else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        };
+        self.db_rx = None;
+        match r {
+            Ok(db) => {
+                if imported {
+                    match db.save(&bizdb_path()) {
+                        Ok(()) => self.toast(format!("統編資料庫匯入完成：{} 筆", fmt_money(db.len() as i64))),
+                        Err(e) => self.warn(format!("統編資料庫讀好了，但存檔失敗：{e}")),
+                    }
+                }
+                // the old database (if any) is dropped here, not kept alongside the new one
+                self.db = Some(Arc::new(db));
+                self.db_hits = (String::new(), Vec::new());
+                self.recompute();
+            }
+            Err(e) => self.warn(format!("統編資料庫：{e}")),
+        }
+    }
+
+    fn recompute(&mut self) {
+        let subject = self.subject();
+        let db = self.db.clone();
+        for l in [&mut self.sales_ds, &mut self.purchase_ds].into_iter().flatten() {
+            l.issues = sales::checks(&l.ds);
+            l.sales = None;
+            l.judges = Vec::new();
+            match l.ds.kind {
+                Kind::Sales => l.sales = Some(sales::report(&l.ds, &subject)),
+                Kind::Purchase => l.judges = l.ds.invoices.iter().map(|v| classify::judge(v, &subject, db.as_deref(), &self.rules)).collect(),
+            }
+        }
+        self.refresh_finals();
+    }
+
+    fn refresh_finals(&mut self) {
+        let subject = self.subject();
+        self.finals = match &self.purchase_ds {
+            None => Vec::new(),
+            Some(l) => l
+                .judges
+                .iter()
+                .zip(&l.ds.invoices)
+                .map(|(j, v)| match self.overrides.map.get(&Overrides::key(&subject, &v.number)) {
+                    Some(o) => FinalRow {
+                        cat: o.cat.unwrap_or(j.cat),
+                        nature: o.nature.unwrap_or(j.nature),
+                        moved: o.cat.is_some_and(|c| c != j.cat) || o.nature.is_some_and(|n| n != j.nature),
+                        note: o.note.clone(),
+                    },
+                    None => FinalRow { cat: j.cat, nature: j.nature, moved: false, note: String::new() },
+                })
+                .collect(),
+        };
+    }
+
+    fn import_path(&mut self, p: &Path) {
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let lower = name.to_lowercase();
+        if lower.ends_with(".csv") || lower.ends_with(".zip") {
+            if self.db_rx.is_some() {
+                self.warn("統編資料庫還在讀取，等它好了再匯入");
+                return;
+            }
+            self.toast(format!("正在匯入統編資料庫「{name}」…"));
+            self.load_db_in_background(p.to_path_buf(), true);
+            self.tab = Tab::BizDb;
+            return;
+        }
+        let subject = self.subject();
+        match import::read_file(p, &subject) {
+            Ok(mut ds) => {
+                if subject.is_empty() {
+                    self.cfg.subject = import::guess_subject(&ds);
+                    self.cfg.save();
+                    ds.kind = import::guess_kind(&ds.file_name, &self.cfg.subject, &ds.invoices);
+                }
+                if let Some(dir) = p.parent() {
+                    self.cfg.last_dir = Some(dir.to_path_buf());
+                }
+                let kind = ds.kind;
+                let slot = if kind == Kind::Sales { &mut self.sales_ds } else { &mut self.purchase_ds };
+                let (merged, msg, warn) = match slot.take() {
+                    Some(old) => match import::merge(&old.ds, &ds, &self.cfg.subject) {
+                        Ok(m) => {
+                            let msg = format!("「{name}」併入{}，共 {} 張", kind.label(), m.invoices.len());
+                            (m, msg, false)
+                        }
+                        Err(e) => (ds, format!("{e}，改用新檔"), true),
+                    },
+                    None => {
+                        let msg = format!("匯入{}「{name}」：{} 張發票、{} 筆明細", kind.label(), ds.invoices.len(), ds.detail.rows.len());
+                        (ds, msg, false)
+                    }
+                };
+                *slot = Some(Loaded { ds: merged, issues: vec![], sales: None, judges: vec![] });
+                if warn { self.warn(msg) } else { self.toast(msg) }
+                if kind == Kind::Purchase {
+                    self.selected = None;
+                    self.ticked.clear();
+                }
+                self.tab = if kind == Kind::Sales { Tab::Sales } else { Tab::Purchase };
+                self.recompute();
+            }
+            Err(e) => self.warn(format!("「{name}」：{e}")),
+        }
+    }
+
+    fn pick_files(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("電子發票 Excel", &["xlsx", "xls"]).set_title("選擇平台下載的銷項或進項檔（可多選）");
+        if let Some(dir) = &self.cfg.last_dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(files) = d.pick_files() {
+            for f in files {
+                self.import_path(&f);
+            }
+        }
+    }
+
+    fn set_override(&mut self, i: usize, cat: Option<Cat>, nature: Option<Nature>) {
+        let Some(l) = &self.purchase_ds else { return };
+        let key = Overrides::key(&self.subject(), &l.ds.invoices[i].number);
+        let o = self.overrides.map.entry(key.clone()).or_default();
+        if let Some(c) = cat {
+            o.cat = if c == l.judges[i].cat { None } else { Some(c) };
+        }
+        if let Some(n) = nature {
+            o.nature = if n == l.judges[i].nature { None } else { Some(n) };
+        }
+        if o.cat.is_none() && o.nature.is_none() && o.note.is_empty() {
+            self.overrides.map.remove(&key);
+        }
+        self.overrides.save();
+        self.refresh_finals();
+    }
+
+    fn reset_override(&mut self, i: usize) {
+        let Some(l) = &self.purchase_ds else { return };
+        self.overrides.map.remove(&Overrides::key(&self.subject(), &l.ds.invoices[i].number));
+        self.overrides.save();
+        self.refresh_finals();
+    }
+
+    fn pick_out_dir(&self) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title("選擇匯出資料夾（檔名用原檔名加備註）");
+        if let Some(dir) = &self.cfg.last_dir {
+            d = d.set_directory(dir);
+        }
+        d.pick_folder()
+    }
+
+    fn confirm_overwrite(paths: &[PathBuf]) -> bool {
+        let exist: Vec<String> = paths.iter().filter(|p| p.exists()).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+        if exist.is_empty() {
+            return true;
+        }
+        rfd::MessageDialog::new()
+            .set_title(APP_NAME)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(format!("這些檔案已經存在，要覆蓋嗎？\n\n{}", exist.join("\n")))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+
+    /// Writes the export for the page in view (銷項 or 進項) into `dir`.
+    fn export_to(&mut self, dir: &Path, ask: bool) -> Result<String, String> {
+        let subject = self.subject();
+        let want_sales = self.tab == Tab::Sales || self.purchase_ds.is_none();
+        if want_sales {
+            let l = self.sales_ds.as_ref().ok_or("還沒有匯入銷項檔")?;
+            let p = dir.join(export::file_name(&l.ds, "申報彙總"));
+            if ask && !Self::confirm_overwrite(std::slice::from_ref(&p)) {
+                return Err(String::new());
+            }
+            export::export_sales(&p, &l.ds, l.sales.as_ref().unwrap(), &subject)?;
+            return Ok(format!("已匯出 {}", p.file_name().unwrap_or_default().to_string_lossy()));
+        }
+        let l = self.purchase_ds.as_ref().ok_or("還沒有匯入進項檔")?;
+        let finals: Vec<export::Final> = l
+            .judges
+            .iter()
+            .zip(&self.finals)
+            .map(|(j, f)| export::Final { judge: j, cat: f.cat, nature: f.nature, moved: f.moved, note: f.note.clone() })
+            .collect();
+        if self.cfg.split_export {
+            let paths: Vec<(Cat, PathBuf)> = Cat::ALL.iter().map(|c| (*c, dir.join(export::file_name(&l.ds, c.label())))).collect();
+            if ask && !Self::confirm_overwrite(&paths.iter().map(|p| p.1.clone()).collect::<Vec<_>>()) {
+                return Err(String::new());
+            }
+            for (c, q) in &paths {
+                export::export_purchases(q, &l.ds, &finals, &subject, Some(*c))?;
+            }
+            Ok(format!("已匯出三個檔到 {}", dir.display()))
+        } else {
+            let p = dir.join(export::file_name(&l.ds, "扣抵判斷"));
+            if ask && !Self::confirm_overwrite(std::slice::from_ref(&p)) {
+                return Err(String::new());
+            }
+            export::export_purchases(&p, &l.ds, &finals, &subject, None)?;
+            Ok(format!("已匯出 {}", p.file_name().unwrap_or_default().to_string_lossy()))
+        }
+    }
+
+    fn export(&mut self) {
+        if (self.tab == Tab::Sales || self.purchase_ds.is_none()) && self.sales_ds.is_none() {
+            self.warn("還沒有匯入銷項檔");
+            return;
+        }
+        let Some(dir) = self.pick_out_dir() else { return };
+        match self.export_to(&dir, true) {
+            Ok(m) => self.toast(m),
+            Err(e) if e.is_empty() => {}
+            Err(e) => self.warn(e),
+        }
+    }
+
+    // ---------- layout ----------
+
+    fn nav(&mut self, ui: &mut Ui) {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(ic::RECEIPT).size(24.0).color(style::accent(style::is_dark(ui))));
+            ui.label(RichText::new(APP_NAME).size(17.0).strong());
+        });
+        ui.add_space(14.0);
+        let n_issue: usize = self.sales_ds.iter().chain(self.purchase_ds.iter()).map(|l| l.issues.len()).sum();
+        let n_manual = self.finals.iter().zip(self.purchase_ds.iter().flat_map(|l| l.judges.iter())).filter(|(f, j)| j.included && f.cat == Cat::Manual).count();
+        let items = [
+            (Tab::Sales, ic::ARROW_CIRCLE_UP, "銷項彙總", None),
+            (Tab::Purchase, ic::ARROW_CIRCLE_DOWN, "進項判斷", (n_manual > 0).then(|| n_manual.to_string())),
+            (Tab::Checks, ic::LIST_CHECKS, "檢核", (n_issue > 0).then(|| n_issue.to_string())),
+            (Tab::BizDb, ic::BUILDINGS, "統編查詢", None),
+            (Tab::Rules, ic::SLIDERS_HORIZONTAL, "判斷規則", None),
+        ];
+        for (t, icon, label, badge) in items {
+            if style::nav_item(ui, self.tab == t, icon, label, badge).clicked() {
+                self.tab = t;
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (icon, tip) = if self.cfg.dark { (ic::SUN, "換成淺色") } else { (ic::MOON, "換成深色") };
+                if ui.button(RichText::new(icon).size(16.0)).on_hover_text(tip).clicked() {
+                    self.cfg.dark = !self.cfg.dark;
+                    style::apply(ui.ctx(), self.cfg.dark);
+                    self.cfg.save();
+                }
+                let db_text = match (&self.db, &self.db_rx) {
+                    (_, Some(_)) => "統編資料庫讀取中…".to_string(),
+                    (Some(d), None) => format!("統編資料庫 {} 筆", fmt_money(d.len() as i64)),
+                    (None, None) => "尚未匯入統編資料庫".to_string(),
+                };
+                ui.label(RichText::new(db_text).size(12.0).weak());
+            });
+            ui.add_space(6.0);
+            let s = self.subject();
+            if !s.is_empty() && !crate::tin::checksum_ok(&s) {
+                ui.label(RichText::new(format!("{} 檢查碼不對", ic::WARNING)).size(12.0).color(ui.visuals().warn_fg_color));
+            } else if let Some(e) = self.db.as_ref().and_then(|d| d.get(&s)) {
+                ui.label(RichText::new(e.name).size(12.0).weak());
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.subject).desired_width(f32::INFINITY).hint_text("8 碼統編"));
+            if r.changed() {
+                self.cfg.save();
+                self.recompute();
+            }
+            ui.label(RichText::new("主體統編").size(12.0).weak());
+        });
+    }
+
+    fn header(&mut self, ui: &mut Ui, icon: &str, title: &str) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            style::page_title(ui, icon, title);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if (self.sales_ds.is_some() || self.purchase_ds.is_some())
+                    && ui.button(format!("{} 清除", ic::TRASH)).on_hover_text("清掉已匯入的發票（手動調整會保留）").clicked()
+                {
+                    self.sales_ds = None;
+                    self.purchase_ds = None;
+                    self.finals.clear();
+                    self.selected = None;
+                    self.ticked.clear();
+                }
+                if ui.button(format!("{} 匯出 Excel", ic::FILE_XLS)).on_hover_text("Ctrl+E　檔名用原檔名加備註").clicked() {
+                    self.export();
+                }
+                if style::primary(ui, &format!("{} 匯入發票檔", ic::FILE_ARROW_DOWN)).on_hover_text("Ctrl+O　也可以把 xlsx 直接拖進視窗").clicked() {
+                    self.pick_files();
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn sales_tab(&mut self, ui: &mut Ui) {
+        self.header(ui, ic::ARROW_CIRCLE_UP, "銷項彙總");
+        let Some(l) = &self.sales_ds else {
+            style::empty_state(ui, ic::FILE_ARROW_DOWN, "還沒有銷項資料", "按「匯入發票檔」，或把平台下載的銷項 xlsx 拖進視窗。\n檔案只在這台電腦讀取，不會上網。");
+            return;
+        };
+        let rep = l.sales.as_ref().unwrap();
+        ui.label(
+            RichText::new(format!(
+                "{}　共 {} 張，計入 {} 張，不計入 {} 張（作廢 {} 張）",
+                l.ds.file_name,
+                l.ds.invoices.len(),
+                l.ds.invoices.len() - rep.excluded,
+                rep.excluded,
+                rep.voided
+            ))
+            .weak(),
+        );
+        ui.add_space(6.0);
+        let a = &rep.all;
+        let w = ((ui.available_width() - 24.0) / 4.0).clamp(150.0, 260.0);
+        ui.horizontal(|ui| {
+            style::tile(ui, w, "銷售額（未稅）", &fmt_money(a.all.sales()), &format!("一般 {}　B2C {}", fmt_money(a.b2b.sales()), fmt_money(a.b2c.sales())), None, None);
+            style::tile(ui, w, "稅額", &fmt_money(a.all.tax), &format!("一般 {}　B2C {}", fmt_money(a.b2b.tax), fmt_money(a.b2c.tax)), None, None);
+            style::tile(ui, w, "含稅合計", &fmt_money(a.all.total), "", None, None);
+            style::tile(ui, w, "計入張數", &a.all.count.to_string(), &format!("一般 {}　B2C {}", a.b2b.count, a.b2c.count), None, None);
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new("B2C（買方統編為 0）：含稅 ÷1.05 算未稅、÷1.05×0.05 算稅額，各自四捨五入；只計「開立已確認」。").size(12.0).weak());
+        ui.add_space(4.0);
+        let mut rows: Vec<(String, &Totals, bool)> = Vec::new();
+        for (p, t) in &rep.periods {
+            let lab = if p.0 == 0 { "日期不明".into() } else { period_label(*p) };
+            rows.push((format!("{lab}　一般統編"), &t.b2b, false));
+            rows.push((format!("{lab}　B2C"), &t.b2c, false));
+            rows.push((format!("{lab}　小計"), &t.all, true));
+        }
+        if rep.periods.len() > 1 {
+            rows.push(("全部合計".into(), &rep.all.all, true));
+        }
+        egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
+            egui::Grid::new("sales_sum").striped(true).num_columns(8).min_col_width(100.0).spacing([14.0, 5.0]).show(ui, |ui| {
+                ui.label("");
+                for h in ["張數", "應稅未稅", "零稅", "免稅", "銷售額合計", "稅額", "含稅合計"] {
+                    num_cell(ui, RichText::new(h).strong());
+                }
+                ui.end_row();
+                for (lab, t, bold) in &rows {
+                    let txt = |s: String| if *bold { RichText::new(s).strong() } else { RichText::new(s) };
+                    ui.label(txt(lab.clone()));
+                    for v in [t.count as i64, t.untaxed, t.zero_rated, t.exempt, t.sales(), t.tax, t.total] {
+                        num_cell(ui, txt(fmt_money(v)));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            for (f, lab) in [(SalesFilter::All, "全部"), (SalesFilter::B2b, "一般統編"), (SalesFilter::B2c, "B2C"), (SalesFilter::Excluded, "不計入")] {
+                ui.selectable_value(&mut self.sales_filter, f, lab);
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.s_search).hint_text(format!("{} 號碼、統編、名稱", ic::MAGNIFYING_GLASS)).desired_width(220.0));
+        });
+        let q = self.s_search.trim().to_string();
+        let idx: Vec<usize> = (0..l.ds.invoices.len())
+            .filter(|&i| {
+                let c = &rep.calcs[i];
+                let ok = match self.sales_filter {
+                    SalesFilter::All => true,
+                    SalesFilter::B2b => c.included && !c.b2c,
+                    SalesFilter::B2c => c.included && c.b2c,
+                    SalesFilter::Excluded => !c.included,
+                };
+                let v = &l.ds.invoices[i];
+                ok && (q.is_empty() || v.number.contains(&q) || v.buyer_id.contains(&q) || v.buyer_name.contains(&q))
+            })
+            .collect();
+        let warn = ui.visuals().warn_fg_color;
+        TableBuilder::new(ui)
+            .id_salt("sales_table")
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::auto().at_least(100.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::auto().at_least(90.0))
+            .column(Column::initial(220.0).clip(true))
+            .column(Column::auto().at_least(70.0))
+            .columns(Column::auto().at_least(90.0), 3)
+            .column(Column::remainder().clip(true))
+            .header(26.0, |mut h| {
+                for t in ["發票號碼", "日期", "買方統編", "買方名稱", "計入", "未稅", "稅額", "含稅", "備註"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(24.0, idx.len(), |mut row| {
+                    let i = idx[row.index()];
+                    let (v, c) = (&l.ds.invoices[i], &rep.calcs[i]);
+                    row.col(|ui| {
+                        ui.monospace(&v.number);
+                    });
+                    row.col(|ui| {
+                        ui.label(v.date.get(..10).unwrap_or(&v.date));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(&v.buyer_id);
+                    });
+                    row.col(|ui| {
+                        ui.label(&v.buyer_name);
+                    });
+                    row.col(|ui| {
+                        if c.included {
+                            ui.label(if c.b2c { "B2C" } else { "一般" });
+                        } else {
+                            ui.label(RichText::new(format!("{} 不計入", ic::PROHIBIT)).color(warn));
+                        }
+                    });
+                    for x in [c.untaxed + c.zero_rated + c.exempt, c.tax, c.total] {
+                        row.col(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if c.included {
+                                    ui.label(fmt_money(x));
+                                }
+                            });
+                        });
+                    }
+                    row.col(|ui| {
+                        ui.label(RichText::new(&c.reason).weak());
+                    });
+                });
+            });
+    }
+
+    fn purchase_tab(&mut self, ui: &mut Ui) {
+        self.header(ui, ic::ARROW_CIRCLE_DOWN, "進項判斷");
+        if self.purchase_ds.is_none() {
+            style::empty_state(ui, ic::FILE_ARROW_DOWN, "還沒有進項資料", "按「匯入發票檔」，或把平台下載的進項 xlsx 拖進視窗。\n檔案只在這台電腦讀取，不會上網。");
+            return;
+        }
+        let dark = style::is_dark(ui);
+        let l = self.purchase_ds.as_ref().unwrap();
+        let included: Vec<usize> = (0..l.judges.len()).filter(|&i| l.judges[i].included).collect();
+        let out = l.judges.len() - included.len();
+        ui.label(
+            RichText::new(format!(
+                "{}　主體 {} 的進項 {} 張{}",
+                l.ds.file_name,
+                self.subject(),
+                included.len(),
+                if out > 0 { format!("，另有 {out} 張不是主體的或不是開立已確認，不列入") } else { String::new() }
+            ))
+            .weak(),
+        );
+        if self.db.is_none() && self.db_rx.is_none() {
+            ui.label(RichText::new(format!("{} 還沒匯入統編資料庫：品名模糊時只能看賣方名稱，人工判斷會比較多。", ic::INFO)).color(ui.visuals().warn_fg_color));
+        }
+        ui.add_space(6.0);
+        let mut new_filter = None;
+        let w = ((ui.available_width() - 24.0) / 4.0).clamp(140.0, 240.0);
+        ui.horizontal(|ui| {
+            let all_tax: i64 = included.iter().map(|&i| l.ds.invoices[i].tax).sum();
+            if style::tile(ui, w, "全部", &format!("{} 張", included.len()), &format!("稅額 {}", fmt_money(all_tax)), None, Some(self.p_filter.is_none())).clicked() {
+                new_filter = Some(None);
+            }
+            for c in Cat::ALL {
+                let ids: Vec<usize> = included.iter().copied().filter(|&i| self.finals[i].cat == c).collect();
+                let tax: i64 = ids.iter().map(|&i| l.ds.invoices[i].tax).sum();
+                let cap = format!("{} {}", style::cat_icon(c), c.label());
+                if style::tile(ui, w, &cap, &format!("{} 張", ids.len()), &format!("稅額 {}", fmt_money(tax)), Some(style::cat_color(c, dark)), Some(self.p_filter == Some(c))).clicked() {
+                    new_filter = Some(Some(c));
+                }
+            }
+        });
+        if let Some(f) = new_filter {
+            self.p_filter = f;
+        }
+        ui.add_space(4.0);
+        let q = self.p_search.trim().to_string();
+        let idx: Vec<usize> = included
+            .iter()
+            .copied()
+            .filter(|&i| self.p_filter.is_none_or(|c| self.finals[i].cat == c))
+            .filter(|&i| {
+                let v = &l.ds.invoices[i];
+                q.is_empty() || v.number.contains(&q) || v.seller_name.contains(&q) || v.seller_id.contains(&q) || v.lines.iter().any(|x| x.name.contains(&q))
+            })
+            .collect();
+        let mut bulk: Option<Cat> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.p_search).hint_text(format!("{} 號碼、賣方、品名", ic::MAGNIFYING_GLASS)).desired_width(200.0));
+            ui.separator();
+            let n = self.ticked.iter().filter(|i| idx.contains(i)).count();
+            if ui.small_button("全選").on_hover_text("勾選目前列出的全部發票").clicked() {
+                self.ticked.extend(idx.iter().copied());
+            }
+            if ui.small_button("取消").clicked() {
+                self.ticked.clear();
+            }
+            ui.label(format!("已勾 {n} 張，移到"));
+            for c in Cat::ALL {
+                let t = RichText::new(format!("{} {}", style::cat_icon(c), c.label())).color(style::cat_color(c, dark));
+                if ui.add_enabled(n > 0, egui::Button::new(t)).clicked() {
+                    bulk = Some(c);
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.cfg.split_export, "匯出時三類分三個檔").changed() {
+                self.cfg.save();
+            }
+        });
+        let mut click: Option<usize> = None;
+        let mut tick_change: Vec<(usize, bool)> = Vec::new();
+        let finals = &self.finals;
+        let selected = self.selected;
+        let ticked = &self.ticked;
+        let mut scroll_to = None;
+        if let Some(s) = selected {
+            if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("eid-scroll-sel"))).unwrap_or(false) {
+                scroll_to = idx.iter().position(|&i| i == s);
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("eid-scroll-sel"), false));
+            }
+        }
+        egui::ScrollArea::horizontal().id_salt("purchase_hscroll").show(ui, |ui| {
+            let mut tb = TableBuilder::new(ui)
+                .id_salt("purchase_table")
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::exact(26.0))
+                .column(Column::auto().at_least(100.0))
+                .column(Column::auto().at_least(84.0))
+                .column(Column::initial(170.0).at_least(90.0).clip(true))
+                .column(Column::initial(170.0).at_least(90.0).clip(true))
+                .columns(Column::auto().at_least(80.0), 2)
+                .column(Column::auto().at_least(96.0))
+                .column(Column::auto().at_least(64.0))
+                .column(Column::remainder().clip(true));
+            if let Some(r) = scroll_to {
+                tb = tb.scroll_to_row(r, Some(Align::Center));
+            }
+            tb.header(26.0, |mut h| {
+                for t in ["", "發票號碼", "日期", "賣方", "品名", "銷售額", "稅額", "判斷", "性質", "備註"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(26.0, idx.len(), |mut row| {
+                    let i = idx[row.index()];
+                    let v = &l.ds.invoices[i];
+                    let j = &l.judges[i];
+                    let f = &finals[i];
+                    row.set_selected(selected == Some(i));
+                    row.col(|ui| {
+                        let mut t = ticked.contains(&i);
+                        if ui.checkbox(&mut t, "").changed() {
+                            tick_change.push((i, t));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.monospace(&v.number);
+                    });
+                    row.col(|ui| {
+                        ui.label(v.date.get(..10).unwrap_or(&v.date));
+                    });
+                    row.col(|ui| {
+                        ui.label(&v.seller_name);
+                    });
+                    row.col(|ui| {
+                        let first = v.lines.iter().find(|x| x.amount > 0.0).or(v.lines.first()).map(|x| x.name.as_str()).unwrap_or("");
+                        if v.lines.len() > 1 {
+                            ui.label(format!("{first}　等 {} 項", v.lines.len()));
+                        } else {
+                            ui.label(first);
+                        }
+                    });
+                    for x in [v.sales_total, v.tax] {
+                        row.col(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(fmt_money(x)));
+                        });
+                    }
+                    row.col(|ui| {
+                        style::cat_chip(ui, f.cat, f.moved);
+                    });
+                    row.col(|ui| {
+                        ui.label(f.nature.label());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(&j.reason).weak());
+                    });
+                    if row.response().clicked() {
+                        click = Some(i);
+                    }
+                });
+            });
+        });
+        for (i, t) in tick_change {
+            if t {
+                self.ticked.insert(i);
+            } else {
+                self.ticked.remove(&i);
+            }
+        }
+        if let Some(i) = click {
+            self.selected = if self.selected == Some(i) { None } else { Some(i) };
+        }
+        if let Some(c) = bulk {
+            let ids: Vec<usize> = self.ticked.iter().copied().filter(|i| idx.contains(i)).collect();
+            for &i in &ids {
+                self.set_override(i, Some(c), None);
+            }
+            self.toast(format!("{} 張移到{}", ids.len(), c.label()));
+            self.ticked.clear();
+        }
+        // keyboard: ↑↓ walk the list, 1/2/3 move the selected invoice, Esc closes the pane
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing && !idx.is_empty() {
+            let (up, down, esc, k1, k2, k3) = ui.input(|i| {
+                (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Escape), i.key_pressed(Key::Num1), i.key_pressed(Key::Num2), i.key_pressed(Key::Num3))
+            });
+            let pos = self.selected.and_then(|s| idx.iter().position(|&i| i == s));
+            if down || up {
+                let next = match pos {
+                    None => 0,
+                    Some(p) if down => (p + 1).min(idx.len() - 1),
+                    Some(p) => p.saturating_sub(1),
+                };
+                self.selected = Some(idx[next]);
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("eid-scroll-sel"), true));
+            }
+            if esc {
+                self.selected = None;
+            }
+            if let Some(s) = self.selected {
+                for (k, c) in [(k1, Cat::Yes), (k2, Cat::No), (k3, Cat::Manual)] {
+                    if k {
+                        self.set_override(s, Some(c), None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn purchase_detail(&mut self, ui: &mut Ui, i: usize) {
+        let dark = style::is_dark(ui);
+        let Some(l) = &self.purchase_ds else { return };
+        let Some(f) = self.finals.get(i).cloned() else { return };
+        let v = &l.ds.invoices[i];
+        let j = &l.judges[i];
+        let mut set_cat = None;
+        let mut set_nat = None;
+        let mut reset = false;
+        let mut close = false;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&v.number).size(17.0).strong().monospace());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button(ic::X).on_hover_text("關閉（Esc）").clicked() {
+                    close = true;
+                }
+            });
+        });
+        egui::ScrollArea::vertical().id_salt("pdetail_scroll").show(ui, |ui| {
+            ui.label(RichText::new(format!("{}　{}", v.date, v.seller_name)).weak());
+            ui.label(RichText::new(format!("賣方統編 {}", v.seller_id)).weak());
+            if let Some(e) = self.db.as_ref().and_then(|d| d.get(&v.seller_id)) {
+                let inds: Vec<String> = e.industries.iter().map(|(c, n)| format!("{c} {n}")).collect();
+                ui.label(RichText::new(format!("{} 營業項目：{}", ic::BUILDINGS, if inds.is_empty() { "（無）".into() } else { inds.join("、") })).weak());
+            }
+            if !v.buyer_mark.is_empty() {
+                ui.label(RichText::new(format!("{} 平台註記：{}", ic::TAG, v.buyer_mark)).italics());
+            }
+            ui.add_space(4.0);
+            egui::Grid::new("pdetail_amt").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                for (k, x) in [("銷售額", v.sales_total), ("稅額", v.tax), ("總計", v.total)] {
+                    ui.label(RichText::new(k).weak());
+                    ui.label(RichText::new(fmt_money(x)).strong());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("規則判斷").size(12.0).weak());
+            ui.horizontal_wrapped(|ui| {
+                style::cat_chip(ui, j.cat, false);
+                ui.label(&j.reason);
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("移到（鍵盤 1 / 2 / 3）").size(12.0).weak());
+            ui.horizontal(|ui| {
+                for c in Cat::ALL {
+                    let t = RichText::new(format!("{} {}", style::cat_icon(c), c.label())).color(style::cat_color(c, dark)).strong();
+                    if ui.add(egui::Button::selectable(f.cat == c, t)).clicked() {
+                        set_cat = Some(c);
+                    }
+                }
+            });
+            ui.label(RichText::new("性質").size(12.0).weak());
+            ui.horizontal(|ui| {
+                for n in Nature::ALL {
+                    if ui.selectable_label(f.nature == n, n.label()).clicked() {
+                        set_nat = Some(n);
+                    }
+                }
+            });
+            if f.moved && ui.button(format!("{} 恢復規則判斷", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                reset = true;
+            }
+            if !j.account.is_empty() {
+                ui.label(RichText::new(format!("建議科目：{}", j.account)).weak());
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new(format!("明細 {} 項", v.lines.len())).size(12.0).weak());
+            for (x, lj) in v.lines.iter().zip(&j.lines) {
+                egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{}.", x.seq)).weak());
+                        ui.label(RichText::new(&x.name).strong());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} × {} = {}", trim_num(x.qty), trim_num(x.price), trim_num(x.amount))).weak());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match lj.cat {
+                            Some(c) => {
+                                style::cat_chip(ui, c, false);
+                            }
+                            None => {
+                                ui.label(RichText::new("不判斷").weak());
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(&lj.reason).size(12.0).weak());
+                });
+                ui.add_space(2.0);
+            }
+        });
+        if close {
+            self.selected = None;
+        }
+        if reset {
+            self.reset_override(i);
+        }
+        if set_cat.is_some() || set_nat.is_some() {
+            self.set_override(i, set_cat, set_nat);
+        }
+    }
+
+    fn checks_tab(&mut self, ui: &mut Ui) {
+        self.header(ui, ic::LIST_CHECKS, "檢核");
+        if self.sales_ds.is_none() && self.purchase_ds.is_none() {
+            style::empty_state(ui, ic::LIST_CHECKS, "還沒有資料可以檢核", "匯入銷項或進項檔後，這裡會列出金額、稅額、明細和號碼的問題。");
+            return;
+        }
+        let ok_col = style::cat_color(Cat::Yes, style::is_dark(ui));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for l in self.sales_ds.iter().chain(self.purchase_ds.iter()) {
+                ui.label(RichText::new(format!("{}　{}", l.ds.kind.label(), l.ds.file_name)).size(16.0).strong());
+                if l.issues.is_empty() {
+                    ui.label(RichText::new(format!("{} 金額、稅額、明細加總、號碼都沒有發現問題", ic::CHECK_CIRCLE)).color(ok_col));
+                }
+                for is in &l.issues {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(ic::WARNING).color(ui.visuals().warn_fg_color));
+                        if !is.number.is_empty() {
+                            ui.monospace(&is.number);
+                        }
+                        ui.label(&is.text);
+                    });
+                }
+                ui.add_space(14.0);
+            }
+        });
+    }
+
+    fn bizdb_tab(&mut self, ui: &mut Ui) {
+        self.header(ui, ic::BUILDINGS, "統編查詢");
+        match (&self.db, &self.db_rx) {
+            (_, Some(_)) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("讀取中… {} 筆", fmt_money(self.db_progress as i64)));
+                });
+            }
+            (Some(d), None) => {
+                ui.label(format!("已有 {} 筆公司與行號。來源：{}", fmt_money(d.len() as i64), d.source));
+            }
+            (None, None) => {
+                ui.label("還沒匯入。");
+            }
+        }
+        ui.label("資料來源是財政部財政資訊中心的「全國營業(稅籍)登記資料集」，政府資料開放平臺可以免費下載 CSV 或 ZIP。在能上網的電腦下載後帶過來匯入一次，之後完全離線查詢；想更新時再匯入新檔。");
+        if ui.add_enabled(self.db_rx.is_none(), egui::Button::new(format!("{} 匯入稅籍登記 CSV / ZIP", ic::DATABASE))).clicked() {
+            let mut d = rfd::FileDialog::new().add_filter("稅籍登記資料", &["csv", "zip"]);
+            if let Some(dir) = &self.cfg.last_dir {
+                d = d.set_directory(dir);
+            }
+            if let Some(p) = d.pick_file() {
+                self.import_path(&p);
+            }
+        }
+        let shown = if bizdb_path().exists() { bizdb_path() } else { bundled_bizdb().unwrap_or_else(bizdb_path) };
+        ui.label(RichText::new(format!("資料庫檔：{}", shown.display())).size(12.0).weak());
+        ui.separator();
+        ui.add(egui::TextEdit::singleline(&mut self.db_query).hint_text(format!("{} 統編或名稱", ic::MAGNIFYING_GLASS)).desired_width(320.0));
+        let Some(db) = self.db.clone() else { return };
+        let q = self.db_query.trim().to_string();
+        if self.db_hits.0 != q {
+            // search once per new query, not every frame
+            let hits = db
+                .search(&q, 200)
+                .into_iter()
+                .map(|e| (e.id.clone(), e.name.to_string(), e.industries.iter().map(|(c, n)| format!("{c} {n}")).collect::<Vec<_>>().join("、")))
+                .collect();
+            self.db_hits = (q.clone(), hits);
+        }
+        if !q.is_empty() {
+            let n = self.db_hits.1.len();
+            ui.label(RichText::new(format!("{n} 筆{}", if n >= 200 { "（只列前 200 筆）" } else { "" })).weak());
+        }
+        let hits = &self.db_hits.1;
+        TableBuilder::new(ui)
+            .id_salt("db_table")
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(90.0))
+            .column(Column::initial(300.0).clip(true))
+            .column(Column::remainder().clip(true))
+            .header(26.0, |mut h| {
+                for t in ["統編", "名稱", "營業項目"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(24.0, hits.len(), |mut row| {
+                    let (id, name, inds) = &hits[row.index()];
+                    row.col(|ui| {
+                        ui.monospace(id);
+                    });
+                    row.col(|ui| {
+                        ui.label(name);
+                    });
+                    row.col(|ui| {
+                        ui.label(inds);
+                    });
+                });
+            });
+    }
+
+    fn rules_tab(&mut self, ui: &mut Ui) {
+        self.header(ui, ic::SLIDERS_HORIZONTAL, "判斷規則");
+        let mut apply = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            if style::primary(ui, &format!("{} 套用並存檔", ic::FLOPPY_DISK)).clicked() {
+                apply = true;
+            }
+            if ui.button(format!("{} 恢復預設規則", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                reset = true;
+            }
+            ui.label(RichText::new(format!("存在 {}", rules_path().display())).size(12.0).weak());
+        });
+        ui.label(RichText::new("每行一條：關鍵字 | 原因 | 建議科目。順序：品名不能扣 → 品名人工 → 品名可扣 → 查賣方行業（不能扣 → 人工 → 可扣）→ 都沒對到就人工判斷。").size(12.0).weak());
+        egui::ScrollArea::vertical().id_salt("rules_scroll").show(ui, |ui| {
+            let t = &mut self.rule_text;
+            let area = |ui: &mut Ui, title: &str, s: &mut String, rows: usize| {
+                egui::CollapsingHeader::new(title).id_salt(title).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(s).desired_rows(rows).desired_width(f32::INFINITY).code_editor());
+                });
+            };
+            area(ui, "品名：不能扣", &mut t.item_no, 12);
+            area(ui, "品名：人工判斷", &mut t.item_manual, 6);
+            area(ui, "品名：可扣", &mut t.item_yes, 12);
+            area(ui, "品名太模糊的字（空格分開）", &mut t.vague, 2);
+            area(ui, "賣方行業或名稱：不能扣", &mut t.seller_no, 8);
+            area(ui, "賣方行業或名稱：人工判斷", &mut t.seller_manual, 6);
+            area(ui, "賣方行業或名稱：可扣", &mut t.seller_yes, 8);
+            area(ui, "算成本的品名字（空格分開，其餘算費用）", &mut t.cost, 2);
+            ui.horizontal(|ui| {
+                ui.label("單一品項未稅金額達");
+                ui.add(egui::TextEdit::singleline(&mut t.threshold).desired_width(80.0));
+                ui.label("元，標成可能是固定資產（勞務、租金等服務不算）");
+            });
+            ui.checkbox(&mut self.rules_conflict, "平台已註記「得抵扣」但規則判不能扣時，改列人工判斷（取消勾選就直接列不能扣）");
+        });
+        if reset {
+            self.rules = Rules::default();
+            self.rule_text = RuleText::from(&self.rules);
+            self.rules_conflict = self.rules.mark_conflict_to_manual;
+            let _ = self.rules.save(&rules_path());
+            self.recompute();
+            self.toast("已恢復預設規則");
+        }
+        if apply {
+            let t = &self.rule_text;
+            let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+            self.rules = Rules {
+                item_no: rules::from_text(&t.item_no),
+                item_manual: rules::from_text(&t.item_manual),
+                item_yes: rules::from_text(&t.item_yes),
+                vague: words(&t.vague),
+                seller_no: rules::from_text(&t.seller_no),
+                seller_manual: rules::from_text(&t.seller_manual),
+                seller_yes: rules::from_text(&t.seller_yes),
+                cost: words(&t.cost),
+                asset_threshold: t.threshold.trim().parse().unwrap_or(80_000),
+                mark_conflict_to_manual: self.rules_conflict,
+            };
+            match self.rules.save(&rules_path()) {
+                Ok(()) => self.toast("規則已套用並存檔"),
+                Err(e) => self.warn(format!("規則已套用，但存檔失敗：{e}")),
+            }
+            self.recompute();
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            let p = f.path().to_path_buf();
+            if !p.as_os_str().is_empty() {
+                self.import_path(&p);
+            }
+        }
+        let (open, exp) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, Key::O), i.consume_key(egui::Modifiers::COMMAND, Key::E)));
+        if open {
+            self.pick_files();
+        }
+        if exp {
+            self.export();
+        }
+    }
+
+    fn drop_overlay(&self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("eid-drop")));
+        let dark = ctx.global_style().visuals.dark_mode;
+        let acc = style::accent(dark);
+        painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(if dark { 140 } else { 70 }));
+        let r = egui::Rect::from_center_size(screen.center(), egui::vec2(420.0, 150.0));
+        painter.rect(r, 14.0, ctx.global_style().visuals.window_fill, egui::Stroke::new(2.0, acc), egui::StrokeKind::Inside);
+        painter.text(r.center() - egui::vec2(0.0, 22.0), egui::Align2::CENTER_CENTER, ic::FILE_ARROW_DOWN, egui::FontId::proportional(34.0), acc);
+        painter.text(r.center() + egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, "放開以匯入發票檔或統編資料", egui::FontId::proportional(17.0), ctx.global_style().visuals.text_color());
+    }
+}
+
+fn num_cell(ui: &mut Ui, t: RichText) {
+    ui.allocate_ui_with_layout(egui::vec2(100.0, 20.0), Layout::right_to_left(Align::Center), |ui| ui.label(t));
+}
+
+fn trim_num(x: f64) -> String {
+    if x.fract() == 0.0 { fmt_money(x as i64) } else { format!("{x}") }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        #[cfg(feature = "soak")]
+        self.soak_step(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let (inner, maxed) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized.unwrap_or(false)));
+            self.cfg.window_maximized = maxed;
+            if let (Some(r), false) = (inner, maxed) {
+                let z = ctx.zoom_factor();
+                if r.width() * z >= 640.0 && r.height() * z >= 400.0 {
+                    self.cfg.window_size = Some([r.width() * z, r.height() * z]);
+                }
+            }
+            self.cfg.zoom = ctx.zoom_factor();
+            self.cfg.save();
+        }
+        self.poll_db(&ctx);
+        self.handle_input(&ctx);
+        egui::Panel::left("nav").resizable(false).exact_size(208.0).show(ui, |ui| self.nav(ui));
+        // the invoice detail pane sits on the right while an invoice is selected
+        let sel = if self.tab == Tab::Purchase && self.purchase_ds.is_some() { self.selected } else { None };
+        let mut open = sel.is_some();
+        egui::Panel::right("pdetail").resizable(true).default_size(400.0).size_range(320.0..=720.0).show_collapsible(ui, &mut open, |ui| {
+            if let Some(i) = sel {
+                self.purchase_detail(ui, i);
+            }
+        });
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.tab {
+            Tab::Sales => self.sales_tab(ui),
+            Tab::Purchase => self.purchase_tab(ui),
+            Tab::Checks => self.checks_tab(ui),
+            Tab::BizDb => self.bizdb_tab(ui),
+            Tab::Rules => self.rules_tab(ui),
+        });
+        style::show_toasts(&ctx, &mut self.toasts);
+        self.drop_overlay(&ctx);
+    }
+}

@@ -1,0 +1,120 @@
+//! Soak test (only built with `--features soak`): the app drives itself through
+//! hours' worth of everyday actions and logs memory use, to catch leaks.
+//! EID_SOAK_SECS = how long to run, EID_SOAK_LOG = log file,
+//! EID_SOAK_FILES = invoice files to re-import (separated by ';').
+
+use super::*;
+use std::io::Write;
+
+pub(super) struct Soak {
+    start: Instant,
+    last_log: Instant,
+    frame: u64,
+    rng: u64,
+    secs: u64,
+    log: std::fs::File,
+    files: Vec<PathBuf>,
+    out: PathBuf,
+    actions: u64,
+}
+
+fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok()))
+        .map(|pages| pages * 4)
+        .unwrap_or(0)
+}
+
+impl Soak {
+    pub(super) fn from_env() -> Option<Soak> {
+        let secs = std::env::var("EID_SOAK_SECS").ok()?.parse().ok()?;
+        let path = std::env::var("EID_SOAK_LOG").unwrap_or_else(|_| "soak.log".into());
+        let log = std::fs::File::create(path).ok()?;
+        let files = std::env::var("EID_SOAK_FILES").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+        let out = std::env::temp_dir().join("eid-soak-out");
+        let _ = std::fs::create_dir_all(&out);
+        Some(Soak { start: Instant::now(), last_log: Instant::now(), frame: 0, rng: 0x9E37_79B9_7F4A_7C15, secs, log, files, out, actions: 0 })
+    }
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+}
+
+impl App {
+    pub(super) fn soak_step(&mut self, ctx: &egui::Context) {
+        let Some(mut s) = self.soak.take() else { return };
+        s.frame += 1;
+        ctx.request_repaint();
+        if s.frame % 2 == 0 {
+            s.actions += 1;
+            let n = self.finals.len();
+            match s.next() % 24 {
+                0 | 1 => self.tab = Tab::Sales,
+                2..=5 => self.tab = Tab::Purchase,
+                6 => self.tab = Tab::Checks,
+                7 => {
+                    self.tab = Tab::BizDb;
+                    self.db_query = ["範例", "9999", "咖啡", "", "百貨"][(s.next() % 5) as usize].to_string();
+                }
+                8 => self.tab = Tab::Rules,
+                9..=12 if n > 0 => {
+                    self.tab = Tab::Purchase;
+                    self.selected = Some((s.next() % n as u64) as usize);
+                }
+                13 | 14 if n > 0 => {
+                    let i = (s.next() % n as u64) as usize;
+                    let c = Cat::ALL[(s.next() % 3) as usize];
+                    self.set_override(i, Some(c), None);
+                }
+                15 if n > 0 => {
+                    let i = (s.next() % n as u64) as usize;
+                    self.reset_override(i);
+                }
+                16 if n > 0 => {
+                    for _ in 0..5 {
+                        self.ticked.insert((s.next() % n as u64) as usize);
+                    }
+                }
+                17 => self.p_filter = [None, Some(Cat::Yes), Some(Cat::No), Some(Cat::Manual)][(s.next() % 4) as usize],
+                18 => self.sales_filter = [SalesFilter::All, SalesFilter::B2b, SalesFilter::B2c, SalesFilter::Excluded][(s.next() % 4) as usize],
+                19 if s.actions % 40 == 0 => {
+                    // re-import the same files: must not grow anything
+                    let f = s.files.clone();
+                    for p in f {
+                        self.import_path(&p);
+                    }
+                }
+                20 if s.actions % 60 == 0 => {
+                    let out = s.out.clone();
+                    for t in [Tab::Sales, Tab::Purchase] {
+                        self.tab = t;
+                        let _ = self.export_to(&out, false);
+                    }
+                }
+                21 if s.actions % 200 == 0 => {
+                    self.cfg.dark = !self.cfg.dark;
+                    style::apply(ctx, self.cfg.dark);
+                }
+                22 => self.toast("soak"),
+                23 if s.actions % 100 == 0 => self.recompute(),
+                _ => {}
+            }
+        }
+        let elapsed = s.start.elapsed().as_secs();
+        if s.last_log.elapsed().as_secs() >= 10 || s.frame == 1 {
+            s.last_log = Instant::now();
+            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len());
+            let _ = s.log.flush();
+        }
+        if elapsed >= s.secs {
+            let _ = writeln!(s.log, "done");
+            let _ = s.log.flush();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.soak = Some(s);
+    }
+}
