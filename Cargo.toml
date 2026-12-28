@@ -1,6 +1,6 @@
 [package]
 name = "einvoice-desk"
-version = "0.2.0"
+version = "0.3.0"
 description = "電子發票工作台 - offline e-invoice checker"
 edition = "2024"
 

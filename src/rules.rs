@@ -156,3 +156,115 @@ pub fn from_text(s: &str) -> Vec<Rule> {
         })
         .collect()
 }
+
+/// Splits a product name into word groups, dropping bracketed marketing text
+/// (【店名】、[促銷]、（規格）…) and anything that isn't a letter, digit or CJK character.
+pub fn segments(name: &str) -> Vec<String> {
+    let mut depth = 0i32;
+    let mut cleaned = String::new();
+    for c in name.chars() {
+        match c {
+            '【' | '[' | '（' | '(' | '「' | '『' | '<' | '〔' | '［' => {
+                depth += 1;
+                cleaned.push(' ');
+            }
+            '】' | ']' | '）' | ')' | '」' | '』' | '>' | '〕' | '］' => {
+                depth = (depth - 1).max(0);
+                cleaned.push(' ');
+            }
+            _ if depth > 0 => {}
+            _ => cleaned.push(c),
+        }
+    }
+    // split on punctuation and spaces, and where Latin letters/digits meet Chinese (範例牌A4紙 → 範例牌 A4 紙)
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_ascii = None;
+    for c in cleaned.chars() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur_ascii = None;
+            continue;
+        }
+        let a = c.is_ascii();
+        if cur_ascii.is_some_and(|x| x != a) {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur_ascii = Some(a);
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// What may follow a keyword and still leave the keyword as the item's subject
+/// (清潔「服務費」, 影印紙「5包」); anything else after it (清潔「鹽」) makes the keyword a modifier.
+fn tail_ok(rest: &str) -> bool {
+    const SUFFIX: [&str; 23] = [
+        "收入", "服務費", "費用", "服務", "用品", "工程款", "工程", "耗材", "用具", "設備", "系統", "方案", "合約", "作業", "維護", "處理", "費", "劑", "組", "款", "案", "包", "箱",
+    ];
+    let mut r = rest;
+    loop {
+        if r.is_empty() {
+            return true;
+        }
+        if let Some(s) = SUFFIX.iter().find(|s| r.starts_with(**s)) {
+            r = &r[s.len()..];
+            continue;
+        }
+        let c = r.chars().next().unwrap();
+        if c.is_ascii_alphanumeric() || "一二三四五六七八九十百千兩第張包盒箱個支組入瓶罐卷捲片件台式份次月期年匣夾機器帶膜卡套架筒桶布刷袋粉液".contains(c) {
+            r = &r[c.len_utf8()..];
+            continue;
+        }
+        return false;
+    }
+}
+
+/// A keyword hit in `name`: the rule, and whether the keyword is the item's subject
+/// (last word of a group, or followed only by a fee/unit word) rather than a modifier.
+pub fn find_subject<'a>(rules: &'a [Rule], name: &str) -> Option<(&'a Rule, bool)> {
+    let segs: Vec<String> = segments(name).iter().map(|s| s.to_uppercase()).collect();
+    let mut first: Option<&Rule> = None;
+    for r in rules {
+        let kw = r.kw.trim().to_uppercase();
+        if kw.is_empty() {
+            continue;
+        }
+        for s in &segs {
+            if let Some(p) = s.rfind(&kw) {
+                if tail_ok(&s[p + kw.len()..]) {
+                    return Some((r, true));
+                }
+                first.get_or_insert(r);
+            }
+        }
+    }
+    first.map(|r| (r, false))
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::*;
+    #[test]
+    fn subject_or_modifier() {
+        let r = Rules::default();
+        let s = |n: &str| find_subject(&r.item_yes, n).map(|(h, head)| (h.kw.clone(), head));
+        assert_eq!(s("辦公室清潔服務費").map(|x| x.1), Some(true));
+        assert_eq!(s("碳粉匣").map(|x| x.1), Some(true));
+        assert_eq!(s("A4 影印紙 5包").map(|x| x.1), Some(true));
+        assert_eq!(s("【某某海鹽】天然 多功能清潔鹽 去油去污 廚房浴室 500g"), Some(("清潔".into(), false)));
+        assert_eq!(s("【範例店】除臭清潔噴霧 浴室/廚房/500ml"), Some(("清潔".into(), false)));
+        assert_eq!(s("冷氣維修"), Some(("維修".into(), true)));
+        assert_eq!(s("範例牌A4影印紙").map(|x| x.1), Some(true));
+        assert_eq!(s("鐵捲門安裝費第二期").map(|x| x.1), Some(true));
+        assert_eq!(s("多功能清潔鹽").map(|x| x.1), Some(false));
+        assert_eq!(s("電費"), Some(("電費".into(), true)));
+        assert_eq!(s("行動電話費"), Some(("電話費".into(), true)));
+        assert_eq!(s("【清潔用品】玫瑰香皂"), None);
+    }
+}

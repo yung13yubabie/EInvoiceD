@@ -135,10 +135,17 @@ pub struct App {
     sales_filter: SalesFilter,
     p_filter: Option<Cat>,
     p_search: String,
+    p_note: String,
+    p_nature: Option<Nature>,
+    p_moved_only: bool,
+    p_manual_line: bool,
+    auto_next: bool,
+    last_idx: Vec<usize>,
     s_search: String,
     selected: Option<usize>,
     ticked: HashSet<usize>,
     toasts: Vec<Toast>,
+    scroll_to_selected: bool,
     font_missing: bool,
     #[cfg(feature = "soak")]
     soak: Option<soak::Soak>,
@@ -188,10 +195,17 @@ impl App {
             sales_filter: SalesFilter::All,
             p_filter: None,
             p_search: String::new(),
+            p_note: String::new(),
+            p_nature: None,
+            p_moved_only: false,
+            p_manual_line: false,
+            auto_next: true,
+            last_idx: Vec::new(),
             s_search: String::new(),
             selected: None,
             ticked: HashSet::new(),
             toasts: Vec::new(),
+            scroll_to_selected: false,
             font_missing,
             #[cfg(feature = "soak")]
             soak: soak::Soak::from_env(),
@@ -384,6 +398,19 @@ impl App {
         }
         self.overrides.save();
         self.refresh_finals();
+    }
+
+    /// Moves one invoice and, when stepping through a list, selects the next one.
+    fn move_and_next(&mut self, i: usize, cat: Option<Cat>, nature: Option<Nature>) {
+        let pos = self.last_idx.iter().position(|&x| x == i);
+        self.set_override(i, cat, nature);
+        if self.auto_next && cat.is_some() && self.selected == Some(i) {
+            if let Some(p) = pos {
+                let next = self.last_idx.get(p + 1).or_else(|| if p > 0 { self.last_idx.get(p - 1) } else { None }).copied();
+                self.selected = next;
+                self.scroll_to_selected = true;
+            }
+        }
     }
 
     fn reset_override(&mut self, i: usize) {
@@ -729,20 +756,53 @@ impl App {
             self.p_filter = f;
         }
         ui.add_space(4.0);
+        // filters: search (號碼、賣方、品名), 備註, 性質, moved only, has a 人工 item
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.p_search).hint_text(format!("{} 號碼、賣方、品名", ic::MAGNIFYING_GLASS)).desired_width(190.0));
+            ui.add(egui::TextEdit::singleline(&mut self.p_note).hint_text(format!("{} 備註內容，例如 停車、餐飲", ic::NOTE)).desired_width(190.0));
+            egui::ComboBox::from_id_salt("p_nature")
+                .selected_text(self.p_nature.map(|n| n.label()).unwrap_or("性質：全部"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.p_nature, None, "全部");
+                    for n in Nature::ALL {
+                        ui.selectable_value(&mut self.p_nature, Some(n), n.label());
+                    }
+                });
+            ui.checkbox(&mut self.p_moved_only, "只看手動改過");
+            ui.checkbox(&mut self.p_manual_line, "只看有人工品項");
+            let any = !self.p_search.is_empty() || !self.p_note.is_empty() || self.p_nature.is_some() || self.p_moved_only || self.p_manual_line || self.p_filter.is_some();
+            if any && ui.small_button(format!("{} 清除篩選", ic::X)).clicked() {
+                self.p_search.clear();
+                self.p_note.clear();
+                self.p_nature = None;
+                self.p_moved_only = false;
+                self.p_manual_line = false;
+                self.p_filter = None;
+            }
+        });
         let q = self.p_search.trim().to_string();
+        let note_q = self.p_note.trim().to_string();
         let idx: Vec<usize> = included
             .iter()
             .copied()
             .filter(|&i| self.p_filter.is_none_or(|c| self.finals[i].cat == c))
+            .filter(|&i| self.p_nature.is_none_or(|n| self.finals[i].nature == n))
+            .filter(|&i| !self.p_moved_only || self.finals[i].moved)
+            .filter(|&i| !self.p_manual_line || l.judges[i].lines.iter().any(|x| x.cat == Some(Cat::Manual)))
+            .filter(|&i| {
+                // 備註 matches the invoice's reason or any item's reason (all words must appear)
+                note_q.is_empty()
+                    || note_q.split_whitespace().all(|w| l.judges[i].reason.contains(w) || l.judges[i].lines.iter().any(|x| x.reason.contains(w)) || l.judges[i].account.contains(w))
+            })
             .filter(|&i| {
                 let v = &l.ds.invoices[i];
                 q.is_empty() || v.number.contains(&q) || v.seller_name.contains(&q) || v.seller_id.contains(&q) || v.lines.iter().any(|x| x.name.contains(&q))
             })
             .collect();
+        self.last_idx.clone_from(&idx);
+        ui.label(RichText::new(format!("列出 {} 張", idx.len())).size(12.0).weak());
         let mut bulk: Option<Cat> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.p_search).hint_text(format!("{} 號碼、賣方、品名", ic::MAGNIFYING_GLASS)).desired_width(200.0));
-            ui.separator();
             let n = self.ticked.iter().filter(|i| idx.contains(i)).count();
             if ui.small_button("全選").on_hover_text("勾選目前列出的全部發票").clicked() {
                 self.ticked.extend(idx.iter().copied());
@@ -758,6 +818,7 @@ impl App {
                 }
             }
             ui.separator();
+            ui.checkbox(&mut self.auto_next, "移動後跳下一張");
             if ui.checkbox(&mut self.cfg.split_export, "匯出時三類分三個檔").changed() {
                 self.cfg.save();
             }
@@ -768,11 +829,9 @@ impl App {
         let selected = self.selected;
         let ticked = &self.ticked;
         let mut scroll_to = None;
-        if let Some(s) = selected {
-            if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("eid-scroll-sel"))).unwrap_or(false) {
-                scroll_to = idx.iter().position(|&i| i == s);
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("eid-scroll-sel"), false));
-            }
+        if let (Some(s), true) = (selected, self.scroll_to_selected) {
+            scroll_to = idx.iter().position(|&i| i == s);
+            self.scroll_to_selected = false;
         }
         egui::ScrollArea::horizontal().id_salt("purchase_hscroll").show(ui, |ui| {
             let mut tb = TableBuilder::new(ui)
@@ -882,7 +941,7 @@ impl App {
                     Some(p) => p.saturating_sub(1),
                 };
                 self.selected = Some(idx[next]);
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("eid-scroll-sel"), true));
+                self.scroll_to_selected = true;
             }
             if esc {
                 self.selected = None;
@@ -890,7 +949,7 @@ impl App {
             if let Some(s) = self.selected {
                 for (k, c) in [(k1, Cat::Yes), (k2, Cat::No), (k3, Cat::Manual)] {
                     if k {
-                        self.set_override(s, Some(c), None);
+                        self.move_and_next(s, Some(c), None);
                     }
                 }
             }
@@ -997,7 +1056,7 @@ impl App {
             self.reset_override(i);
         }
         if set_cat.is_some() || set_nat.is_some() {
-            self.set_override(i, set_cat, set_nat);
+            self.move_and_next(i, set_cat, set_nat);
         }
     }
 

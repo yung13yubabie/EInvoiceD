@@ -138,13 +138,19 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
             lj.cat = Some(Cat::Manual);
             lj.reason = format!("品名有「{}」：{}", h.kw, h.reason);
             lj.account = h.account.clone();
-        } else if let Some(h) = rules::find(&r.item_yes, name) {
+        } else if let Some((h, true)) = rules::find_subject(&r.item_yes, name) {
             lj.cat = Some(Cat::Yes);
             lj.reason = format!("品名有「{}」，營業用", h.kw);
             lj.account = h.account.clone();
         } else {
             let vague = is_vague(name, r);
-            let lead = if vague { format!("品名「{name}」很模糊") } else { format!("品名「{name}」沒有對到規則") };
+            let short = short_name(name);
+            let lead = match rules::find_subject(&r.item_yes, name) {
+                // a keyword that only describes the product (清潔「鹽」) doesn't make it deductible
+                Some((h, false)) => format!("品名「{short}」有「{}」但不是品項主體", h.kw),
+                _ if vague => format!("品名「{short}」很模糊"),
+                _ => format!("品名「{short}」沒有對到規則"),
+            };
             // a seller that "looks fine" only vouches for its own services; a specific product it sells could be personal
             let goods_from_ok_seller = !vague && seller.0 == Some(Cat::Yes) && (!SERVICE.contains(&seller.2.as_str()) || seller_sells_goods);
             match &seller.0 {
@@ -186,11 +192,11 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
         cat = Cat::No;
         let n = judged.iter().filter(|(_, l)| l.cat == Some(Cat::No)).count();
         let extra = if n > 1 { format!("（共 {n} 項不能扣）") } else { String::new() };
-        j.reason = format!("第 {} 項「{}」{}{extra}，整張不能扣", i + 1, v.lines[*i].name.trim(), strip_name(&l.reason));
+        j.reason = format!("第 {} 項「{}」{}{extra}，整張不能扣", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
         j.account = l.account.clone();
     } else if let Some((i, l)) = judged.iter().find(|(_, l)| l.cat == Some(Cat::Manual)) {
         cat = Cat::Manual;
-        j.reason = format!("第 {} 項「{}」{}", i + 1, v.lines[*i].name.trim(), strip_name(&l.reason));
+        j.reason = format!("第 {} 項「{}」{}", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
         j.account = l.account.clone();
     } else {
         cat = Cat::Yes;
@@ -206,8 +212,8 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
             cat = Cat::Manual;
             j.reason = format!("平台已註記「{mark}」，但{}，要確認", j.reason);
         } else if cat == Cat::Manual {
-            cat = Cat::Yes;
-            j.reason = format!("平台已註記「{mark}」（規則原本要人工判斷：{}）", j.reason);
+            // a 人工 item keeps the whole invoice in 人工, even with the platform's mark
+            j.reason = format!("{}（平台已註記「{mark}」）", j.reason);
         }
     }
     if v.tax == 0 && cat == Cat::Yes {
@@ -238,6 +244,12 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
         j.account = "固定資產（待確認）".into();
     }
     j
+}
+
+/// Long product titles are cut for reasons and messages.
+fn short_name(name: &str) -> String {
+    let n = name.trim();
+    if n.chars().count() > 26 { format!("{}…", n.chars().take(26).collect::<String>()) } else { n.to_string() }
 }
 
 fn strip_name(reason: &str) -> String {
