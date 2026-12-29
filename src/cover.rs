@@ -29,6 +29,12 @@ pub struct Clients {
     pub list: Vec<Client>,
 }
 
+/// Every data file carries its format number. Files from v0.9.0 and before have none (= 0) and
+/// read as they are; v0.9.0 reads the new files too, since it skips fields it doesn't know.
+/// Raise this only when a field changes its meaning, and teach `load_json` to convert.
+pub(crate) const FORMAT_VERSION: u64 = 1;
+const FORMAT_KEY: &str = "format_version";
+
 fn json_path(name: &str) -> PathBuf {
     config::data_dir().join(name)
 }
@@ -38,10 +44,10 @@ fn json_path(name: &str) -> PathBuf {
 static NO_SAVE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn block_saving(name: &str) {
-    if let Ok(mut v) = NO_SAVE.lock() {
-        if !v.iter().any(|x| x == name) {
-            v.push(name.to_string());
-        }
+    if let Ok(mut v) = NO_SAVE.lock()
+        && !v.iter().any(|x| x == name)
+    {
+        v.push(name.to_string());
     }
 }
 
@@ -59,9 +65,33 @@ pub(crate) fn load_json<T: Default + for<'a> Deserialize<'a>>(name: &str) -> (T,
             return (T::default(), Some(format!("{name} 讀不到（{e}），這次先不用它，也不會存檔蓋掉它")));
         }
     };
-    let parsed = std::str::from_utf8(&bytes).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(t).map_err(|e| e.to_string()));
+    let parsed = std::str::from_utf8(&bytes).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(t).map_err(|e| e.to_string()));
+    let version = parsed.as_ref().ok().and_then(|v| v.get(FORMAT_KEY)).and_then(|v| v.as_u64()).unwrap_or(0);
+    let parsed = parsed.and_then(|v| serde_json::from_value::<T>(v).map_err(|e| e.to_string()));
     match parsed {
-        Ok(v) => (v, None),
+        Ok(v) if version > FORMAT_VERSION => {
+            // written by a newer version: read what this one knows, but never save over it
+            block_saving(name);
+            (v, Some(format!("{name} 是新版程式存的，這次只讀不存，免得蓋掉新版的內容")))
+        }
+        Ok(v) => {
+            if version < FORMAT_VERSION {
+                // the first time this version opens an older file, a copy of it is kept as it was
+                let stem = name.trim_end_matches(".json");
+                let keep = p.with_file_name(format!("{stem}.v{version}備份.json"));
+                if !keep.exists()
+                    && let Err(e) = std::fs::copy(&p, &keep)
+                {
+                    return (v, Some(format!("{name} 讀得進來，但留舊版備份失敗（{e}）；原檔還在，存檔時會改成新格式")));
+                }
+            }
+            (v, None)
+        }
+        // a newer version's file this one can't follow: never rename it and never save over it
+        Err(e) if version > FORMAT_VERSION => {
+            block_saving(name);
+            (T::default(), Some(format!("{name} 是新版程式存的，這一版讀不懂（{e}），這次先不用它，也不會存檔蓋掉它")))
+        }
         Err(e) => {
             let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S").to_string();
             let stem = name.trim_end_matches(".json");
@@ -87,7 +117,11 @@ pub(crate) fn save_json<T: Serialize>(name: &str, v: &T) -> Result<(), String> {
     if NO_SAVE.lock().is_ok_and(|x| x.iter().any(|n| n == name)) {
         return Err(format!("{name} 開啟時讀不到，這次不存，免得蓋掉原檔"));
     }
-    let s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    let mut val = serde_json::to_value(v).map_err(|e| e.to_string())?;
+    if let Some(o) = val.as_object_mut() {
+        o.insert(FORMAT_KEY.into(), FORMAT_VERSION.into());
+    }
+    let s = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
     let p = json_path(name);
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
@@ -178,10 +212,12 @@ pub fn used_ranges(ds: &Dataset, period: (i32, u32)) -> Vec<Range> {
             continue;
         }
         let n = v.number.trim();
-        if n.len() == 10 && n.is_ascii() && n[..2].chars().all(|c| c.is_ascii_uppercase()) {
-            if let Ok(x) = n[2..].parse::<u64>() {
-                by.entry(n[..2].to_string()).or_default().push(x);
-            }
+        if n.len() == 10
+            && n.is_ascii()
+            && n[..2].chars().all(|c| c.is_ascii_uppercase())
+            && let Ok(x) = n[2..].parse::<u64>()
+        {
+            by.entry(n[..2].to_string()).or_default().push(x);
         }
     }
     let mut out = Vec::new();
@@ -388,6 +424,50 @@ mod tests {
         assert!(c.upsert(e2));
         assert_eq!(c.list.len(), 1);
         assert_eq!((c.list[0].sales.untaxed, c.list[0].blank[0].to.as_str(), c.list[0].note.as_str()), (5, "00000099", "手寫"));
+    }
+    #[test]
+    fn old_files_load_get_a_copy_and_newer_ones_are_never_overwritten() {
+        let _g = crate::config::TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("eid_format_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: this test sets the data folder for its own process only
+        unsafe { std::env::set_var("EID_DATA_DIR", &dir) };
+        // other tests in this process may have marked these names as not to be saved
+        if let Ok(mut v) = NO_SAVE.lock() {
+            v.clear();
+        }
+        // a v0.9.0 file: no format number
+        let old = r#"{"list":[{"id":"99990004","short":"範例","code":"1001","note":"自繳"}]}"#;
+        std::fs::write(dir.join("clients.json"), old).unwrap();
+        let (c, err) = Clients::load();
+        assert!(err.is_none());
+        assert_eq!(c.get("99990004").map(|x| x.short.as_str()), Some("範例"));
+        assert_eq!(std::fs::read_to_string(dir.join("clients.v0備份.json")).unwrap(), old, "the old file is kept as it was");
+        c.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join("clients.json")).unwrap();
+        assert!(saved.contains("\"format_version\": 1"));
+        // v0.9.0 reads the new file: the extra field is skipped
+        let back: Clients = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.list.len(), 1);
+        // a file from a newer version is read, but never saved over
+        std::fs::write(dir.join("covers.json"), r#"{"format_version":99,"list":[]}"#).unwrap();
+        let (c, err) = Covers::load();
+        assert!(err.is_some_and(|e| e.contains("新版")));
+        assert!(c.save().is_err());
+        assert!(std::fs::read_to_string(dir.join("covers.json")).unwrap().contains("99"));
+        // a newer file this version can't follow is neither renamed nor saved over
+        let odd = r#"{"format_version":2,"list":"a different shape"}"#;
+        std::fs::write(dir.join("covers.json"), odd).unwrap();
+        let (c, err) = Covers::load();
+        assert!(c.list.is_empty() && err.is_some_and(|e| e.contains("讀不懂")));
+        assert!(c.save().is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("covers.json")).unwrap(), odd);
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("壞檔")));
+        if let Ok(mut v) = NO_SAVE.lock() {
+            v.clear();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn broken_list_is_kept_aside() {

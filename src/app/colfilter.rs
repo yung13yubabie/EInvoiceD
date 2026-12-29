@@ -21,6 +21,13 @@ pub struct ColFilters {
 const SHOW: usize = 42;
 
 impl ColFilters {
+    /// A text that changes whenever what the filters keep or the sort changes (for caching views).
+    pub fn key(&self) -> String {
+        let mut cols: Vec<_> = self.keep.iter().collect();
+        cols.sort_by_key(|(c, _)| **c);
+        format!("{cols:?}{:?}", self.sort)
+    }
+
     pub fn keeps(&self, col: &str, val: &str) -> bool {
         self.keep.get(col).is_none_or(|s| s.contains(val))
     }
@@ -34,9 +41,6 @@ impl ColFilters {
     /// For a column that holds several values per row (品名): the row stays when any value is kept.
     pub fn keeps_any<'a>(&self, col: &str, mut vals: impl Iterator<Item = &'a str>) -> bool {
         !self.active(col) || vals.any(|v| self.keeps(col, v))
-    }
-    pub fn any(&self) -> bool {
-        !self.keep.is_empty() || self.sort.is_some()
     }
     pub fn clear(&mut self) {
         self.keep.clear();
@@ -211,16 +215,6 @@ pub fn reason_kind(reason: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reason_groups() {
-        assert_eq!(reason_kind("第 1 項「選物鏡框」沒有對到規則，查賣方：行業 471200 百貨公司"), "第 # 項「…」沒有對到規則，查賣方：行業 # 百貨公司");
-        assert_eq!(reason_kind("品名有「停車」：停車費"), "品名有「…」：停車費");
-    }
-}
-
 /// Every 品名 in a set of invoices, each counted once per invoice that has it.
 pub fn item_names<'a>(invoices: impl Iterator<Item = &'a crate::model::Invoice>) -> Vec<(String, usize)> {
     count(invoices.flat_map(|v| {
@@ -229,4 +223,14 @@ pub fn item_names<'a>(invoices: impl Iterator<Item = &'a crate::model::Invoice>)
         n.dedup();
         n
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reason_groups() {
+        assert_eq!(reason_kind("第 1 項「選物鏡框」沒有對到規則，查賣方：行業 471200 百貨公司"), "第 # 項「…」沒有對到規則，查賣方：行業 # 百貨公司");
+        assert_eq!(reason_kind("品名有「停車」：停車費"), "品名有「…」：停車費");
+    }
 }

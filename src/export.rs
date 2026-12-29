@@ -72,9 +72,9 @@ fn write_sheet(ws: &mut Worksheet, f: &Fmt, sheet: &Sheet, rows: &[usize], extra
     }
     for (out_r, &src) in rows.iter().enumerate() {
         let r = (out_r + 1) as u32;
-        let row = &sheet.rows[src];
+        let row = sheet.rows.row(src);
         for c in 0..n {
-            put(ws, f, r, c as u16, &headers[c], row.get(c).map(|s| s.as_str()).unwrap_or(""))?;
+            put(ws, f, r, c as u16, &headers[c], row.get(c).unwrap_or(""))?;
         }
         for (k, cell) in extra(src).into_iter().enumerate() {
             let c = (n + k) as u16;
@@ -199,10 +199,10 @@ fn swap_in_with(pairs: &[(PathBuf, PathBuf)], app: &str, rename: impl Fn(&Path, 
         };
         if rename(tmp, target).is_err() {
             let mut stuck = Vec::new();
-            if let Some(o) = &old {
-                if rename(o, target).is_err() {
-                    stuck.push((file(o), file(target)));
-                }
+            if let Some(o) = &old
+                && rename(o, target).is_err()
+            {
+                stuck.push((file(o), file(target)));
             }
             stuck.extend(undo(&done));
             drop_temps(pairs);
@@ -311,7 +311,7 @@ pub fn export_sales(path: &Path, ds: &Dataset, rep: &SalesReport, subject: &str)
     }
     {
         let ws = wb.add_worksheet().set_name("彙總").map_err(e)?;
-        ws.write_string_with_format(0, 0, &format!("銷項彙總　主體 {subject}　來源 {}", ds.file_name), &f.bold).map_err(e)?;
+        ws.write_string_with_format(0, 0, format!("銷項彙總　主體 {subject}　來源 {}", ds.file_name), &f.bold).map_err(e)?;
         ws.write_string(1, 0, "只計「開立已確認」；買方統編為 0 或空白的 B2C 發票，含稅金額 ÷1.05 算未稅、÷1.05×0.05 算稅額，各自四捨五入到整數。").map_err(e)?;
         ws.write_string(1, 0, "應稅未稅＋稅額＝應稅含稅；零稅率、免稅整張另計，不拆稅；全部合計＝應稅含稅＋零稅率＋免稅。混合課稅的發票同時算在應稅和零稅率／免稅的張數裡。").map_err(e)?;
         let heads = ["項目", "張數", "應稅張數", "應稅未稅", "稅額", "應稅含稅", "零稅率張數", "零稅率", "免稅張數", "免稅", "全部合計"];
@@ -330,7 +330,7 @@ pub fn export_sales(path: &Path, ds: &Dataset, rep: &SalesReport, subject: &str)
             totals_rows(ws, &f, &mut r, "全部合計", &rep.all.all).map_err(e)?;
         }
         r += 1;
-        ws.write_string(r, 0, &format!("不計入 {} 張（其中作廢 {} 張），見發票頁的「計入申報」欄。", rep.excluded, rep.voided)).map_err(e)?;
+        ws.write_string(r, 0, format!("不計入 {} 張（其中作廢 {} 張），見發票頁的「計入申報」欄。", rep.excluded, rep.voided)).map_err(e)?;
         ws.set_column_width(0, 26).map_err(e)?;
         for c in 1..11 {
             ws.set_column_width(c, 13).map_err(e)?;
@@ -443,8 +443,8 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
         ws.write_string_with_format(r, 0, "性質", &f.head).map_err(e)?;
         let mut col = 1u16;
         for c in &cats {
-            ws.write_string_with_format(r, col, &format!("{}張數", c.label()), &f.head).map_err(e)?;
-            ws.write_string_with_format(r, col + 1, &format!("{}未稅", c.label()), &f.head).map_err(e)?;
+            ws.write_string_with_format(r, col, format!("{}張數", c.label()), &f.head).map_err(e)?;
+            ws.write_string_with_format(r, col + 1, format!("{}未稅", c.label()), &f.head).map_err(e)?;
             col += 2;
         }
         ws.write_string_with_format(r, col, "張數", &f.head).map_err(e)?;
@@ -479,7 +479,7 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
             r += 1;
             let out = ds.invoices.iter().enumerate().filter(|(i, _)| !finals[*i].judge.included).count();
             if out > 0 {
-                ws.write_string(r, 0, &format!("另有 {out} 張不是主體的或不是開立已確認，沒有列入（見「未列入」頁）。")).map_err(e)?;
+                ws.write_string(r, 0, format!("另有 {out} 張不是主體的或不是開立已確認，沒有列入（見「未列入」頁）。")).map_err(e)?;
             }
         }
         ws.set_column_width(0, 16).map_err(e)?;

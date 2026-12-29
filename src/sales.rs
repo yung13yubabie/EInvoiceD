@@ -308,10 +308,12 @@ pub fn gaps(ds: &Dataset) -> Vec<(String, u64, u64)> {
     let mut by: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for v in &ds.invoices {
         let n = v.number.trim();
-        if n.len() == 10 && n.is_ascii() && n[..2].chars().all(|c| c.is_ascii_uppercase()) {
-            if let Ok(x) = n[2..].parse::<u64>() {
-                by.entry(n[..2].to_string()).or_default().push(x);
-            }
+        if n.len() == 10
+            && n.is_ascii()
+            && n[..2].chars().all(|c| c.is_ascii_uppercase())
+            && let Ok(x) = n[2..].parse::<u64>()
+        {
+            by.entry(n[..2].to_string()).or_default().push(x);
         }
     }
     let mut out = Vec::new();

@@ -44,10 +44,8 @@ impl App {
                 changed = true;
             }
         }
-        if changed {
-            if let Err(e) = self.clients.save() {
-                self.warn(format!("客戶設定存不進去：{e}"));
-            }
+        if changed && let Err(e) = self.clients.save() {
+            self.warn(format!("客戶設定存不進去：{e}"));
         }
     }
 
@@ -62,7 +60,7 @@ impl App {
     }
 
     pub(super) fn covers_tab(&mut self, ui: &mut Ui) {
-        self.header(ui, ic::FILE_TEXT, "封面清單");
+        self.header(ui, "封面清單", "一頁三家，依清單順序");
         self.prefill_shorts();
         self.current_strip(ui);
         let n = self.covers.list.len();
@@ -74,7 +72,8 @@ impl App {
         self.covers_toolbar(ui);
         ui.add_space(6.0);
         let h = ui.available_height();
-        let list_w = (ui.available_width() * 0.32).clamp(200.0, 330.0);
+        // wide enough for a name beside the row buttons even at 150%; the paper takes the rest
+        let list_w = (ui.available_width() * 0.34).clamp(270.0, 340.0).min(ui.available_width() - 320.0).max(200.0);
         egui_extras::StripBuilder::new(ui).size(egui_extras::Size::exact(list_w)).size(egui_extras::Size::remainder().at_least(320.0)).horizontal(|mut strip| {
             strip.cell(|ui| {
                 ui.set_min_height(h);
@@ -89,7 +88,7 @@ impl App {
 
     /// The client loaded now, in one line, with 加入封面.
     fn current_strip(&mut self, ui: &mut Ui) {
-        let Some(e) = self.current_cover() else {
+        let Some(e) = self.current_cover_cached() else {
             ui.label(RichText::new(format!("{} 匯入一家的發票檔（進銷項可以放在同一個檔）後，這裡會算出封面要的數字。", ic::INFO)).weak());
             ui.add_space(4.0);
             return;
@@ -152,7 +151,9 @@ impl App {
             self.pcf.set_only("判斷", [Cat::Manual.label().to_string()]);
             self.tab = Tab::Purchase;
         }
-        if go {
+        if go && self.import_job.is_some() {
+            self.warn("還在讀檔，讀完再加入封面");
+        } else if go {
             self.ui_covers.confirm_manual = false;
             let mut e = e.clone();
             e.added = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M").to_string();
@@ -193,17 +194,18 @@ impl App {
             let nt = self.ui_covers.ticked.len();
             if nt > 0 {
                 ui.separator();
-                if ui.button(RichText::new(format!("{} 刪除勾選的 {nt} 家", ic::TRASH)).color(ui.visuals().error_fg_color)).on_hover_text("刪了可以按「復原」拿回來").clicked() {
+                if ui.button(RichText::new(format!("{} 刪除勾選的 {nt} 家", ic::TRASH)).color(ui.visuals().error_fg_color)).on_hover_text("刪了可以按「復原」拿回來，在下一次修改之前都可以").clicked()
+                {
                     list_act = Some(ListAct::Delete(self.ui_covers.ticked.iter().copied().collect()));
                 }
                 if ui.button("取消勾選").clicked() {
                     self.ui_covers.ticked.clear();
                 }
             }
-            if let Some(label) = self.ui_covers.undo.as_ref().map(|u| u.label().to_string()) {
-                if style::named(ui.button(format!("{} 復原", ic::ARROW_COUNTER_CLOCKWISE)).on_hover_text(format!("把「{label}」改回去（Ctrl+Z）")), "復原上一步").clicked() {
-                    list_act = Some(ListAct::Undo);
-                }
+            if let Some(label) = self.ui_covers.undo.as_ref().map(|u| u.label().to_string())
+                && style::named(ui.button(format!("{} 復原", ic::ARROW_COUNTER_CLOCKWISE)).on_hover_text(format!("把「{label}」改回去（Ctrl+Z）；在下一次修改之前都可以")), "復原上一步").clicked()
+            {
+                list_act = Some(ListAct::Undo);
             }
             // on the right when there is room, else on the next line instead of over 套用
             let word = |ui: &mut Ui| {
@@ -305,7 +307,7 @@ impl App {
                 // the row's own click/drag sense is registered before its buttons (UiBuilder::sense),
                 // so the buttons inside sit on top and get their clicks
                 let row = ui.scope_builder(egui::UiBuilder::new().id_salt(("cover_row", i)).sense(Sense::click_and_drag()), |ui| {
-                    let hot = selected || ui.response().hovered() || ui.rect_contains_pointer(ui.max_rect());
+                    let hot = selected || ui.response().contains_pointer();
                     let fill = if selected {
                         acc.gamma_multiply(0.14)
                     } else if hot {
@@ -324,8 +326,11 @@ impl App {
                             }
                             ui.label(RichText::new(ic::DOTS_SIX_VERTICAL).size(14.0).color(weak)).on_hover_text("按住拖曳換位置");
                             ui.label(RichText::new(format!("{:>2}", i + 1)).size(14.0).color(weak).monospace());
-                            // ↑ ↓ 刪除 on every row, full colour when the row is hovered or picked
-                            let buttons = 3.0 * 26.0 + 2.0 * 4.0;
+                            // ↑ ↓ 刪除 only on the picked or hovered row; the rest keep the right-click menu and the keys
+                            let show = selected || hot;
+                            // a small button is its icon plus padding on both sides, at least 26 wide
+                            let b = (14.0 + 2.0 * ui.spacing().button_padding.x).max(26.0);
+                            let buttons = if show { 3.0 * b + 3.0 * 4.0 } else { 0.0 };
                             let text_w = (ui.available_width() - buttons - 4.0).max(50.0);
                             ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -338,33 +343,36 @@ impl App {
                                 ui.add(egui::Label::new(job).truncate().selectable(false)).on_hover_text(format!("{short}{tag}"));
                                 ui.add(egui::Label::new(RichText::new(&sub).size(12.0).color(if blank_open { warn } else { weak })).truncate().selectable(false));
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let tint = |t: &str| {
-                                    if hot { RichText::new(t) } else { RichText::new(t).color(weak) }
-                                };
-                                if style::named(
-                                    ui.add(egui::Button::new(tint(ic::TRASH)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("從清單刪除（可以復原，Delete 鍵）"),
-                                    "從清單刪除（可以復原，Delete 鍵）",
-                                )
-                                .clicked()
-                                {
-                                    act = Some(ListAct::Delete(vec![i]));
-                                }
-                                if style::named(
-                                    ui.add_enabled(i + 1 < n, egui::Button::new(tint(ic::ARROW_DOWN)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("往後（Alt+↓）"),
-                                    "往後（Alt+↓）",
-                                )
-                                .clicked()
-                                {
-                                    act = Some(ListAct::Move(i, i + 1));
-                                }
-                                if style::named(ui.add_enabled(i > 0, egui::Button::new(tint(ic::ARROW_UP)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("往前（Alt+↑）"), "往前（Alt+↑）")
+                            if show {
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let tint = RichText::new;
+                                    if style::named(
+                                        ui.add(egui::Button::new(tint(ic::TRASH)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("從清單刪除（在下一次修改之前可以復原，Delete 鍵）"),
+                                        "從清單刪除（可以復原，Delete 鍵）",
+                                    )
                                     .clicked()
-                                {
-                                    act = Some(ListAct::Move(i, i - 1));
-                                }
-                            });
+                                    {
+                                        act = Some(ListAct::Delete(vec![i]));
+                                    }
+                                    if style::named(
+                                        ui.add_enabled(i + 1 < n, egui::Button::new(tint(ic::ARROW_DOWN)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("往後（Alt+↓）"),
+                                        "往後（Alt+↓）",
+                                    )
+                                    .clicked()
+                                    {
+                                        act = Some(ListAct::Move(i, i + 1));
+                                    }
+                                    if style::named(
+                                        ui.add_enabled(i > 0, egui::Button::new(tint(ic::ARROW_UP)).small().min_size(Vec2::new(26.0, 22.0))).on_hover_text("往前（Alt+↑）"),
+                                        "往前（Alt+↑）",
+                                    )
+                                    .clicked()
+                                    {
+                                        act = Some(ListAct::Move(i, i - 1));
+                                    }
+                                });
+                            }
                         });
                     });
                 });
@@ -508,7 +516,7 @@ impl App {
                 self.ui_covers.ticked.clear();
                 self.ui_covers.sel = list[0].min(self.covers.list.len().saturating_sub(1));
                 self.store_covers();
-                self.toast(format!("已{label}，按「復原」可以拿回來"));
+                self.toast(format!("已{label}，在下一次修改之前按「復原」可以拿回來"));
             }
             ListAct::Undo => {
                 // reverses only that one step; everything else in the list stays as it is now
@@ -590,10 +598,10 @@ impl App {
         } else if edits.filled {
             self.store_covers();
         }
-        if edits.client {
-            if let Err(e) = self.clients.save() {
-                self.warn(format!("客戶設定存不進去：{e}"));
-            }
+        if edits.client
+            && let Err(e) = self.clients.save()
+        {
+            self.warn(format!("客戶設定存不進去：{e}"));
         }
     }
 
@@ -759,7 +767,7 @@ impl App {
                 })
                 .inner;
             let bi = r;
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &format!("空白迄號 {}", bi + 1)));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("空白迄號 {}", bi + 1)));
             if resp.changed() {
                 edits.cover = true;
             }
@@ -941,22 +949,6 @@ impl App {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::drop_index;
-    use eframe::egui::{Pos2, Rect};
-
-    #[test]
-    fn drop_positions() {
-        let rects: Vec<Rect> = (0..4).map(|i| Rect::from_min_max(Pos2::new(0.0, i as f32 * 10.0), Pos2::new(10.0, i as f32 * 10.0 + 10.0))).collect();
-        assert_eq!(drop_index(&rects, -5.0), 0);
-        assert_eq!(drop_index(&rects, 4.0), 0);
-        assert_eq!(drop_index(&rects, 6.0), 1);
-        assert_eq!(drop_index(&rects, 26.0), 3);
-        assert_eq!(drop_index(&rects, 99.0), 4);
-    }
-}
-
 /// One change to the 封面清單 order.
 pub(super) enum ListAct {
     /// from, to (positions after the move)
@@ -976,5 +968,21 @@ impl CoverUndo {
         match self {
             CoverUndo::Moved { label, .. } | CoverUndo::Deleted { label, .. } => label,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drop_index;
+    use eframe::egui::{Pos2, Rect};
+
+    #[test]
+    fn drop_positions() {
+        let rects: Vec<Rect> = (0..4).map(|i| Rect::from_min_max(Pos2::new(0.0, i as f32 * 10.0), Pos2::new(10.0, i as f32 * 10.0 + 10.0))).collect();
+        assert_eq!(drop_index(&rects, -5.0), 0);
+        assert_eq!(drop_index(&rects, 4.0), 0);
+        assert_eq!(drop_index(&rects, 6.0), 1);
+        assert_eq!(drop_index(&rects, 26.0), 3);
+        assert_eq!(drop_index(&rects, 99.0), 4);
     }
 }

@@ -1,4 +1,5 @@
 target/
+target-*/
 *.xlsx
 統編資料庫.bin
 電子發票工作台資料/

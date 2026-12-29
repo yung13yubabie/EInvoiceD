@@ -37,40 +37,65 @@ pub fn excel_serial_to_text(v: f64) -> String {
     if secs == 0 { d.to_string() } else { format!("{d} {h:02}:{m:02}:{s:02}") }
 }
 
-fn sheet_from_rows(name: &str, rows: Vec<Vec<String>>, must: &str) -> Option<Sheet> {
-    let hi = rows.iter().take(15).position(|r| r.iter().any(|c| norm(c) == must))?;
-    let mut headers = rows[hi].clone();
+/// Builds a sheet from a range: the header row is the first of the top 15 that holds `must`;
+/// rows below it are cut or padded to the header width, and blank rows are left out.
+fn sheet_from_range(name: &str, range: &calamine::Range<Data>, must: &str) -> Result<Option<Sheet>, String> {
+    let Some(hi) = range.rows().take(15).position(|r| r.iter().any(|c| norm(&cell_text(c)) == must)) else { return Ok(None) };
+    let Some(hrow) = range.rows().nth(hi) else { return Ok(None) };
+    let mut headers: Vec<String> = hrow.iter().map(cell_text).collect();
     // drop trailing empty header columns
     while headers.last().is_some_and(|h| h.trim().is_empty()) {
         headers.pop();
     }
     let n = headers.len();
-    let mut out = Vec::new();
-    for r in rows.into_iter().skip(hi + 1) {
-        if r.iter().all(|c| c.trim().is_empty()) {
+    let mut out = Rows::default();
+    let mut cells: Vec<String> = Vec::with_capacity(n);
+    for r in range.rows().skip(hi + 1) {
+        cells.clear();
+        cells.extend(r.iter().take(n).map(cell_text));
+        if cells.iter().all(|c| c.trim().is_empty()) && r.iter().skip(n).all(|c| cell_text(c).trim().is_empty()) {
             continue;
         }
-        let mut r = r;
-        r.resize(n, String::new());
-        out.push(r);
+        cells.resize(n, String::new());
+        out.push(cells.iter().map(String::as_str))?;
     }
-    Some(Sheet { name: name.to_string(), headers, rows: out })
+    out.shrink_to_fit();
+    Ok(Some(Sheet { name: name.to_string(), headers, rows: out }))
+}
+
+/// What to tell him when a file can't be opened: the likely cause in plain words, then the
+/// library's own message in brackets for when he has to ask someone.
+fn open_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    let why = if l.contains("zip") || l.contains("eocd") {
+        "這不是完整的 xlsx 檔，可能下載沒完成，或副檔名被改過。請回平台重新下載"
+    } else if l.contains("password") || l.contains("encrypt") {
+        "這個檔有密碼保護，請先在 Excel 取消密碼再匯入"
+    } else if l.contains("no such file") || l.contains("not found") || l.contains("找不到") {
+        "找不到這個檔，可能被移走或改名了"
+    } else if l.contains("denied") || l.contains("being used") || l.contains("os error 32") {
+        "這個檔正被其他程式使用或沒有權限讀取，請先在 Excel 關掉它"
+    } else if l.contains("extension") || l.contains("unsupported") {
+        "只能匯入 xlsx 或 xls 檔"
+    } else {
+        "這個檔打不開"
+    };
+    format!("打不開檔案：{why}（{e}）")
 }
 
 /// Reads an export file. `subject` is the 主體統編 (may be empty: then guessed).
 pub fn read_file(path: &Path, subject: &str) -> Result<Dataset, String> {
-    let mut wb = open_workbook_auto(path).map_err(|e| format!("打不開檔案：{e}"))?;
+    let mut wb = open_workbook_auto(path).map_err(|e| open_error(&e.to_string()))?;
     let names = wb.sheet_names().to_vec();
     let mut head = None;
     let mut detail = None;
     for n in &names {
         let Ok(range) = wb.worksheet_range(n) else { continue };
-        let rows: Vec<Vec<String>> = range.rows().map(|r| r.iter().map(cell_text).collect()).collect();
-        let has = |w: &str| rows.iter().take(15).any(|r| r.iter().any(|c| norm(c) == w));
+        let has = |w: &str| range.rows().take(15).any(|r| r.iter().any(|c| norm(&cell_text(c)) == w));
         if head.is_none() && has("發票號碼") && has("總計") {
-            head = sheet_from_rows(n, rows, "發票號碼");
+            head = sheet_from_range(n, &range, "發票號碼")?;
         } else if detail.is_none() && has("發票號碼") && has("品名") {
-            detail = sheet_from_rows(n, rows, "發票號碼");
+            detail = sheet_from_range(n, &range, "發票號碼")?;
         }
     }
     let head = head.ok_or("找不到發票表頭工作表（要有「發票號碼」和「總計」欄）")?;
@@ -88,10 +113,11 @@ pub fn build(head: Sheet, detail: Sheet, file_name: &str, subject: &str) -> Resu
             return Err(format!("表頭工作表少了「{n}」欄"));
         }
     }
-    let get = |r: &Vec<String>, name: &str| c(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+    let get = |r: &Row, name: &str| c(name).and_then(|i| r.get(i)).map(str::to_string).unwrap_or_default();
     let mut invoices: Vec<Invoice> = Vec::new();
     let mut by_no: HashMap<String, usize> = HashMap::new();
     for (i, r) in head.rows.iter().enumerate() {
+        let r = &r;
         let number = get(r, "發票號碼");
         if number.is_empty() {
             continue;
@@ -131,9 +157,10 @@ pub fn build(head: Sheet, detail: Sheet, file_name: &str, subject: &str) -> Resu
         invoices.push(inv);
     }
     let dc = |name: &str| detail.col(name);
-    let dget = |r: &Vec<String>, name: &str| dc(name).and_then(|i| r.get(i)).cloned().unwrap_or_default();
+    let dget = |r: &Row, name: &str| dc(name).and_then(|i| r.get(i)).map(str::to_string).unwrap_or_default();
     let mut orphan = 0;
     for (i, r) in detail.rows.iter().enumerate() {
+        let r = &r;
         let no = dget(r, "發票號碼");
         let Some(&k) = by_no.get(&no) else {
             orphan += 1;
@@ -218,13 +245,13 @@ pub fn merge(a: &Dataset, b: &Dataset, subject: &str) -> Result<Dataset, String>
     let known: std::collections::HashSet<&str> = a.invoices.iter().map(|v| v.number.as_str()).collect();
     let hcol = b.head.col("發票號碼").unwrap_or(0);
     let before = head.rows.len();
-    head.rows.extend(b.head.rows.iter().filter(|r| !known.contains(r.get(hcol).map(|s| s.as_str()).unwrap_or(""))).cloned());
+    head.rows.extend_from(&b.head.rows, |r| !known.contains(r.get(hcol).unwrap_or("")))?;
     let skipped = b.head.rows.len() - (head.rows.len() - before);
     let mut detail = if a.detail.headers.is_empty() { b.detail.clone() } else { a.detail.clone() };
     if !a.detail.headers.is_empty() {
         // a 明細 row of an invoice that `a` already has would double its lines
         let col = b.detail.col("發票號碼").unwrap_or(0);
-        detail.rows.extend(b.detail.rows.iter().filter(|r| !known.contains(r.get(col).map(|s| s.as_str()).unwrap_or(""))).cloned());
+        detail.rows.extend_from(&b.detail.rows, |r| !known.contains(r.get(col).unwrap_or("")))?;
     }
     let name = if skipped == b.head.rows.len() { a.file_name.clone() } else { format!("{}、{}", a.file_name, b.file_name) };
     let mut ds = build(head, detail, &name, subject)?;
@@ -304,15 +331,11 @@ pub fn split_mixed(ds: Dataset, subject: &str) -> Vec<Dataset> {
     let neither = ds.invoices.len() - ds.invoices.iter().filter(|v| v.seller_id.trim() == s || v.buyer_id.trim() == s).count();
     let mut out = Vec::new();
     for kind in [Kind::Sales, Kind::Purchase] {
-        let keep: std::collections::HashSet<&str> = ds
-            .invoices
-            .iter()
-            .filter(|v| if kind == Kind::Sales { v.seller_id.trim() == s } else { v.buyer_id.trim() == s && v.seller_id.trim() != s })
-            .map(|v| v.number.as_str())
-            .collect();
+        let keep: std::collections::HashSet<&str> =
+            ds.invoices.iter().filter(|v| if kind == Kind::Sales { v.seller_id.trim() == s } else { v.buyer_id.trim() == s && v.seller_id.trim() != s }).map(|v| v.number.as_str()).collect();
         let pick = |sh: &Sheet| {
             let col = sh.col("發票號碼").unwrap_or(0);
-            Sheet { name: sh.name.clone(), headers: sh.headers.clone(), rows: sh.rows.iter().filter(|r| keep.contains(r.get(col).map(|x| x.as_str()).unwrap_or(""))).cloned().collect() }
+            Sheet { name: sh.name.clone(), headers: sh.headers.clone(), rows: sh.rows.filtered(|r| keep.contains(r.get(col).unwrap_or(""))) }
         };
         let (head, detail) = (pick(&ds.head), pick(&ds.detail));
         let Ok(mut part) = build(head, detail, &ds.file_name, s) else { continue };
@@ -377,5 +400,21 @@ mod split_tests {
         let parts = split_mixed(ds, "99990004");
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].invoices.len(), n);
+    }
+}
+
+#[cfg(test)]
+mod open_errors {
+    #[test]
+    fn a_broken_file_gets_a_plain_reason() {
+        let dir = std::env::temp_dir().join(format!("eid_badfile_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("壞掉.xlsx");
+        std::fs::write(&p, b"PK\x03\x04 not really a zip").unwrap();
+        let e = super::read_file(&p, "").err().unwrap();
+        assert!(e.contains("不是完整的 xlsx 檔"), "{e}");
+        let e = super::read_file(&dir.join("沒有這個檔.xlsx"), "").err().unwrap();
+        assert!(e.contains("找不到這個檔"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -31,6 +31,10 @@ pub struct LearnUi {
     /// moves that were already saved when the program started (made before this version)
     pub legacy_keys: std::collections::HashSet<String>,
     pub hits: Option<(String, usize, usize, HashMap<String, usize>)>,
+    /// remembered names the 品名 rules now judge differently: (client, rules then, key → (rule's answer, keyword));
+    /// cleared whenever the remembered names are saved
+    pub conflicts: Option<(String, crate::rules::Rules, HashMap<String, (Cat, String)>)>,
+    pub only_conflicts: bool,
 }
 
 const UNDO_KEEP: usize = 30;
@@ -164,6 +168,7 @@ impl App {
     }
 
     fn save_memory(&mut self) {
+        self.ui_learn.conflicts = None;
         if let Err(e) = self.memory.save() {
             self.warn(format!("記住的品名存不進去：{e}"));
         }
@@ -222,11 +227,11 @@ impl App {
             }
             let mut seen = Vec::new();
             for x in &v.lines {
-                if let Some(e) = self.memory.lookup(&x.name, &subject) {
-                    if !seen.contains(&e.key) {
-                        seen.push(e.key.clone());
-                        *m.entry(e.key.clone()).or_insert(0) += 1;
-                    }
+                if let Some(e) = self.memory.lookup(&x.name, &subject)
+                    && !seen.contains(&e.key)
+                {
+                    seen.push(e.key.clone());
+                    *m.entry(e.key.clone()).or_insert(0) += 1;
                 }
             }
         }
@@ -285,8 +290,7 @@ impl App {
     fn legacy_moves(&self) -> Vec<(usize, Cat)> {
         let subject = self.subject();
         let Some(l) = &self.purchase_ds else { return Vec::new() };
-        l.ds
-            .invoices
+        l.ds.invoices
             .iter()
             .zip(&l.judges)
             .enumerate()
@@ -386,6 +390,17 @@ impl App {
                 self.ui_learn.hits = Some((client.clone(), self.memory.list.len(), n_inv, self.memory_hits()));
             }
             let hits = self.ui_learn.hits.as_ref().map(|h| h.3.clone()).unwrap_or_default();
+            if !matches!(&self.ui_learn.conflicts, Some((c, r, _)) if *c == client && *r == self.rules) {
+                let map = self
+                    .memory
+                    .list
+                    .iter()
+                    .filter(|e| e.client == client)
+                    .filter_map(|e| crate::classify::item_rule(&e.name, &self.rules).filter(|(c, _)| Some(*c) != e.cat).map(|x| (e.key.clone(), x)))
+                    .collect();
+                self.ui_learn.conflicts = Some((client.clone(), self.rules.clone(), map));
+            }
+            let conflicts = self.ui_learn.conflicts.as_ref().map(|c| c.2.clone()).unwrap_or_default();
             let mut set_cat: Option<(usize, Cat)> = None;
             let mut delete: Option<usize> = None;
             let mut undo = false;
@@ -398,6 +413,10 @@ impl App {
                 }
                 if self.purchase_ds.is_some() {
                     ui.checkbox(&mut self.ui_learn.only_used, "只看這次檔案用到的");
+                }
+                if !conflicts.is_empty() || self.ui_learn.only_conflicts {
+                    ui.checkbox(&mut self.ui_learn.only_conflicts, format!("只看跟規則不同的（{}）", conflicts.len()))
+                        .on_hover_text("這些品名照你記住的算；下面的規則現在會判成別的。要照規則就刪掉，要保留就不用動");
                 }
                 let n = self.ui_learn.undo.len();
                 if ui.add_enabled(n > 0, egui::Button::new(format!("{} 復原", ic::ARROW_U_UP_LEFT))).on_hover_text(format!("可以復原 {n} 步")).clicked() {
@@ -413,6 +432,7 @@ impl App {
                     e.client == client
                         && self.ui_learn.only.is_none_or(|c| e.cat == Some(c))
                         && (!self.ui_learn.only_used || hits.contains_key(&e.key))
+                        && (!self.ui_learn.only_conflicts || conflicts.contains_key(&e.key))
                         && (q.is_empty() || e.name.to_lowercase().contains(&q) || (!qk.is_empty() && e.key.contains(&qk)))
                 })
                 .collect();
@@ -428,7 +448,7 @@ impl App {
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .max_scroll_height(360.0)
                     .column(Column::remainder().at_least(180.0).clip(true))
-                    .column(Column::exact(190.0))
+                    .column(Column::exact(250.0))
                     .column(Column::exact(80.0))
                     .column(Column::exact(130.0))
                     .column(Column::exact(70.0))
@@ -464,13 +484,17 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     for c in [Cat::Yes, Cat::No] {
-                                        let t = RichText::new(format!("{} {}", style::cat_icon(c), c.label())).color(style::cat_color(c, dark));
+                                        let t = RichText::new(c.label()).color(style::cat_color(c, dark));
                                         if ui.add(egui::Button::selectable(e.cat == Some(c), t)).clicked() && e.cat != Some(c) {
                                             set_cat = Some((i, c));
                                         }
                                     }
                                     if e.prev.is_some() {
                                         ui.label(RichText::new(ic::ARROWS_CLOCKWISE).size(12.0).weak()).on_hover_text("改過");
+                                    }
+                                    if let Some((c, kw)) = conflicts.get(&e.key) {
+                                        ui.label(RichText::new(format!("規則：{}", c.label())).size(12.0).color(ui.visuals().warn_fg_color))
+                                            .on_hover_text(format!("品名有「{kw}」，規則現在會判成{}；記住的優先", c.label()));
                                     }
                                 });
                             });
@@ -512,14 +536,12 @@ impl App {
                 self.save_memory();
                 self.rejudge_after_memory(Some([key].into()));
             }
-            if undo {
-                if let Some(prev) = self.ui_learn.undo.pop() {
-                    self.memory.list = prev;
-                    self.memory.reindex();
-                    self.save_memory();
-                    self.rejudge_after_memory(None);
-                    self.toast("已復原上一步");
-                }
+            if undo && let Some(prev) = self.ui_learn.undo.pop() {
+                self.memory.list = prev;
+                self.memory.reindex();
+                self.save_memory();
+                self.rejudge_after_memory(None);
+                self.toast("已復原上一步");
             }
         });
     }

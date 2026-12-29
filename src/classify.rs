@@ -2,8 +2,8 @@
 //! 一張發票只要有一個品項不可扣，整張不可扣。
 
 use crate::bizdb::BizDb;
-use crate::model::*;
 use crate::memory::Memory;
+use crate::model::*;
 use crate::rules::{self, Rules};
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +135,23 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
 }
 
 /// Same as `judge`, with the item names he has had remembered deciding those items first.
+/// What the 品名 rules alone say about one item name: the first of 不可扣, 人工, 可扣 (as the item
+/// itself) that matches, with the keyword. None when only the seller check could decide. This is
+/// the same order as [`judge_with`] uses, and is used to point out a remembered name the rules
+/// now judge differently.
+pub fn item_rule(name: &str, r: &Rules) -> Option<(Cat, String)> {
+    let name = name.trim();
+    if let Some(h) = rules::find(&r.item_no, name) {
+        Some((Cat::No, h.kw.trim().to_string()))
+    } else if let Some(h) = rules::find(&r.item_manual, name) {
+        Some((Cat::Manual, h.kw.trim().to_string()))
+    } else if let Some((h, true)) = rules::find_subject(&r.item_yes, name) {
+        Some((Cat::Yes, h.kw.trim().to_string()))
+    } else {
+        None
+    }
+}
+
 pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem: Option<&Memory>) -> Judge {
     let mut j = Judge { included: true, cat: Cat::Manual, reason: String::new(), nature: Nature::Expense, account: String::new(), lines: Vec::new(), deciding: Vec::new() };
     if v.status != crate::sales::OK_STATUS {
@@ -149,12 +166,10 @@ pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem
     }
     let seller = seller_view(v, db, r);
     // a seller that also sells goods (retail, wholesale, online shops) can't vouch for a product by its trade
-    let seller_sells_goods = db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| {
-        e.industries.iter().any(|(_, n)| ["零售", "批發", "購物", "百貨", "郵購", "拍賣", "量販", "製造"].iter().any(|w| n.contains(w)))
-    });
+    let seller_sells_goods =
+        db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| e.industries.iter().any(|(_, n)| ["零售", "批發", "購物", "百貨", "郵購", "拍賣", "量販", "製造"].iter().any(|w| n.contains(w))));
     let subj_ind = subject_industry(db, subject);
-    let seller_same_trade = !subj_ind.is_empty()
-        && db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| e.industries.iter().any(|(c, _)| subj_ind.contains(&c[..4].to_string())));
+    let seller_same_trade = !subj_ind.is_empty() && db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| e.industries.iter().any(|(c, _)| subj_ind.contains(&c[..4].to_string())));
     // judge each line
     let mut from_memory_no = false;
     for l in &v.lines {
@@ -321,10 +336,10 @@ fn strip_name(reason: &str) -> String {
     if let Some(rest) = reason.strip_prefix("品名有") {
         return format!("有{rest}");
     }
-    if let Some(p) = reason.find('」') {
-        if reason.starts_with("品名「") {
-            return reason[p + '」'.len_utf8()..].to_string();
-        }
+    if let Some(p) = reason.find('」')
+        && reason.starts_with("品名「")
+    {
+        return reason[p + '」'.len_utf8()..].to_string();
     }
     reason.to_string()
 }
@@ -439,5 +454,20 @@ mod tests {
         e.buyer_id = "10458575".into();
         e.buyer_mark = "得抵扣之進貨及費用".into();
         assert_eq!(judge_with(&e, "10458575", None, &r, Some(&m)).cat, Cat::No);
+    }
+
+    #[test]
+    fn item_rule_matches_what_judge_does_for_the_item() {
+        let r = Rules::default();
+        for name in ["影印紙 A4", "電影票", "咖啡豆 1kg", "清潔鹽", "停車費", "某某某"] {
+            let v = Invoice { status: crate::sales::OK_STATUS.into(), buyer_id: "99990002".into(), lines: vec![Line { name: name.into(), amount: 100.0, ..Default::default() }], ..Default::default() };
+            let j = judge_with(&v, "99990002", None, &r, None);
+            if let Some((c, kw)) = item_rule(name, &r) {
+                assert_eq!(j.lines[0].cat, Some(c), "{name}");
+                assert!(j.lines[0].reason.contains(&kw), "{name}");
+            } else {
+                assert!(!j.lines[0].reason.starts_with("品名有"), "{name}: {}", j.lines[0].reason);
+            }
+        }
     }
 }

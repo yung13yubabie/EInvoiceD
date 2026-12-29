@@ -19,11 +19,7 @@ pub(super) struct Soak {
 }
 
 fn rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok()))
-        .map(|pages| pages * 4)
-        .unwrap_or(0)
+    std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok())).map(|pages| pages * 4).unwrap_or(0)
 }
 
 impl Soak {
@@ -149,7 +145,19 @@ impl App {
         let elapsed = s.start.elapsed().as_secs();
         if s.last_log.elapsed().as_secs() >= 10 || s.frame == 1 {
             s.last_log = Instant::now();
-            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={} covers={} clients={} memory={} undo={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len(), self.covers.list.len(), self.clients.list.len(), self.memory.list.len(), self.ui_learn.undo.len());
+            let _ = writeln!(
+                s.log,
+                "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={} covers={} clients={} memory={} undo={}",
+                s.frame,
+                s.actions,
+                rss_kb(),
+                self.toasts.len(),
+                self.overrides.map.len(),
+                self.covers.list.len(),
+                self.clients.list.len(),
+                self.memory.list.len(),
+                self.ui_learn.undo.len()
+            );
             let _ = s.log.flush();
         }
         if elapsed >= s.secs {

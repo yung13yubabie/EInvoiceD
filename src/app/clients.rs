@@ -39,10 +39,10 @@ impl App {
             return;
         }
         let mut name = cover::name_in_data(&id, self.sales_ds.as_ref().map(|l| &l.ds), self.purchase_ds.as_ref().map(|l| &l.ds));
-        if name.is_empty() {
-            if let Some(e) = self.db.as_ref().and_then(|d| d.get(&id)) {
-                name = e.name.to_string();
-            }
+        if name.is_empty()
+            && let Some(e) = self.db.as_ref().and_then(|d| d.get(&id))
+        {
+            name = e.name.to_string();
         }
         if self.clients.ensure(&id, &name) {
             match self.clients.save() {
@@ -53,6 +53,16 @@ impl App {
     }
 
     /// The cover entry for what is loaded now, with the final 進項 classes.
+    /// [`Self::current_cover`], kept until the data or the 主體 changes (it adds up every invoice).
+    pub(super) fn current_cover_cached(&mut self) -> Option<CoverEntry> {
+        let key = format!("{}|{}", self.data_gen, self.subject());
+        if self.cover_now.as_ref().is_none_or(|(k, _)| *k != key) {
+            let e = self.current_cover();
+            self.cover_now = Some((key, e));
+        }
+        self.cover_now.as_ref().and_then(|(_, e)| e.clone())
+    }
+
     pub(super) fn current_cover(&self) -> Option<CoverEntry> {
         let id = self.subject();
         if id.is_empty() {
@@ -68,8 +78,7 @@ impl App {
     }
 
     pub(super) fn clients_tab(&mut self, ui: &mut Ui) {
-        self.header(ui, ic::ADDRESS_BOOK, "客戶設定");
-        ui.label(RichText::new("封面上的簡稱、#代號和備註（例如 自繳、403直扣法）在這裡設定。匯入發票時，資料裡有的客戶會自動加進來，沒有的按「新增客戶」。").weak());
+        self.header(ui, "客戶設定", "簡稱、#代號和備註用在封面；匯入新客戶時自動加入");
         ui.add_space(6.0);
         let mut start_edit: Option<(Option<usize>, Client)> = None;
         ui.horizontal(|ui| {
@@ -158,12 +167,13 @@ impl App {
                 let id = c.id.trim();
                 if !id.is_empty() && !crate::tin::checksum_ok(id) {
                     ui.label(RichText::new(format!("{} 檢查碼不對", ic::WARNING)).color(ui.visuals().warn_fg_color));
-                } else if let Some(n) = &db_name {
-                    if c.name.trim().is_empty() && ui.small_button(format!("用統編資料庫的名稱：{n}")).clicked() {
-                        c.name = n.clone();
-                        if c.short.trim().is_empty() {
-                            c.short = cover::suggest_short(n);
-                        }
+                } else if let Some(n) = &db_name
+                    && c.name.trim().is_empty()
+                    && ui.small_button(format!("用統編資料庫的名稱：{n}")).clicked()
+                {
+                    c.name = n.clone();
+                    if c.short.trim().is_empty() {
+                        c.short = cover::suggest_short(n);
                     }
                 }
             });

@@ -391,7 +391,7 @@ mod tests {
         };
         let plain = CoverEntry { has_purchase: true, sales: Sums { count: 3, untaxed: 1000, tax: 50, total: 1050, ..Default::default() }, ..entry("99990002") };
         let p = dir.join("plain.docx");
-        write_covers(&p, &[plain.clone()], &Clients::default()).unwrap();
+        write_covers(&p, std::slice::from_ref(&plain), &Clients::default()).unwrap();
         let d = read(&p);
         assert!(d.contains(">銷項<") && !d.contains("零稅率") && !d.contains("免稅"));
         let mut both = plain;

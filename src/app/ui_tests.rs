@@ -119,6 +119,24 @@ impl H {
         self.click_nth(t, 0);
     }
 
+    /// 封面清單: the row's ↑ ↓ 刪除 show only on the picked or hovered row, so hover row `n`
+    /// (counted by its tick box) and press the button `t` that sits on that row.
+    pub fn click_row_button(&mut self, t: &str, n: usize) {
+        let rows = self.all("勾選，可以一次刪除好幾家");
+        let r = rows.get(n).unwrap_or_else(|| panic!("only {} rows", rows.len())).0;
+        self.move_to(Pos2::new(r.right() + 60.0, r.center().y));
+        self.settle();
+        let (b, dis) = *self.all(t).iter().find(|(b, _)| (b.center().y - r.center().y).abs() < 16.0).unwrap_or_else(|| panic!("no {t:?} on row {n}"));
+        assert!(!dis, "{t:?} on row {n} is disabled");
+        self.click_at(b.center());
+    }
+
+    /// A point on row `n`'s text in 封面清單.
+    pub fn cover_row_point(&self, n: usize) -> Pos2 {
+        let r = self.all("勾選，可以一次刪除好幾家")[n].0;
+        Pos2::new(r.right() + 60.0, r.center().y)
+    }
+
     pub fn drag(&mut self, from: Pos2, to: Pos2, steps: usize) {
         self.move_to(from);
         self.button(from, egui::PointerButton::Primary, true);
@@ -194,19 +212,22 @@ fn covers_flow(zoom: f32, size: Vec2) {
     assert_eq!(h.order(), ids(&["1", "2", "3", "4", "5"]));
     h.click("封面清單");
     h.settle();
-    // the second row's ↓ (each row has one, the last is disabled)
+    // the row buttons show only on the picked row (the first) and the hovered one
+    assert_eq!(h.all("往後（Alt+↓）").len(), 1, "only the picked row shows its buttons");
+    h.move_to(h.cover_row_point(4));
+    h.settle();
     let downs = h.all("往後（Alt+↓）");
-    assert_eq!(downs.len(), 5, "one ↓ per row");
-    assert!(downs[4].1, "the last row's ↓ is disabled");
-    h.click_nth("往後（Alt+↓）", 1);
+    assert_eq!(downs.len(), 2, "picked row and hovered row");
+    assert!(downs[1].1, "the last row's ↓ is disabled");
+    h.click_row_button("往後（Alt+↓）", 1);
     assert_eq!(h.order(), ids(&["1", "3", "2", "4", "5"]), "↓ on row 2");
-    h.click_nth("往前（Alt+↑）", 3);
+    h.click_row_button("往前（Alt+↑）", 3);
     assert_eq!(h.order(), ids(&["1", "3", "4", "2", "5"]), "↑ on row 4");
     // 復原 puts the last move back
     h.click("復原上一步");
     assert_eq!(h.order(), ids(&["1", "3", "2", "4", "5"]), "undo");
     // delete row 1, then undo
-    h.click_nth("從清單刪除", 0);
+    h.click_row_button("從清單刪除", 0);
     assert_eq!(h.order(), ids(&["3", "2", "4", "5"]), "delete");
     h.click("復原上一步");
     assert_eq!(h.order(), ids(&["1", "3", "2", "4", "5"]), "undo delete");
@@ -219,21 +240,16 @@ fn covers_flow(zoom: f32, size: Vec2) {
     h.click("復原上一步");
     assert_eq!(h.order(), ids(&["1", "3", "2", "4", "5"]));
     // drag the first row below the fourth
-    let rows = h.all("往後（Alt+↓）");
-    let r0 = rows[0].0;
-    let r3 = rows[3].0;
-    let from = Pos2::new(r0.left() - 60.0, r0.center().y);
-    let to = Pos2::new(from.x, r3.center().y + 12.0);
+    let from = h.cover_row_point(0);
+    let to = Pos2::new(from.x, h.cover_row_point(3).y + 12.0);
     h.drag(from, to, 8);
     assert_eq!(h.order(), ids(&["3", "2", "4", "1", "5"]), "drag down");
-    let rows = h.all("往後（Alt+↓）");
-    let from = Pos2::new(rows[4].0.left() - 60.0, rows[4].0.center().y);
-    let to = Pos2::new(from.x, rows[0].0.top() - 4.0);
+    let from = h.cover_row_point(4);
+    let to = Pos2::new(from.x, h.cover_row_point(0).y - 16.0);
     h.drag(from, to, 8);
     assert_eq!(h.order(), ids(&["5", "3", "2", "4", "1"]), "drag up");
     // keyboard: pick row 2 by clicking its text, Alt+↓ moves it, Delete removes, Ctrl+Z undoes
-    let rows = h.all("往後（Alt+↓）");
-    h.click_at(Pos2::new(rows[1].0.left() - 60.0, rows[1].0.center().y));
+    h.click_at(h.cover_row_point(1));
     assert_eq!(h.app.ui_covers.sel, 1);
     h.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
     assert_eq!(h.order(), ids(&["5", "2", "3", "4", "1"]), "Alt+↓");
@@ -244,8 +260,7 @@ fn covers_flow(zoom: f32, size: Vec2) {
     h.key(egui::Key::Z, egui::Modifiers::COMMAND);
     assert_eq!(h.order(), ids(&["5", "3", "2", "4", "1"]), "Ctrl+Z");
     // right-click menu
-    let rows = h.all("往後（Alt+↓）");
-    h.right_click_at(Pos2::new(rows[2].0.left() - 60.0, rows[2].0.center().y));
+    h.right_click_at(h.cover_row_point(2));
     h.click("移到最前");
     assert_eq!(h.order(), ids(&["2", "5", "3", "4", "1"]), "menu: to the top");
     // order survives a restart
@@ -368,7 +383,7 @@ fn sweep(zoom: f32, size: Vec2) -> Vec<String> {
                 continue;
             }
             // a table's column-width handle: dragged, not pressed
-            if label.is_empty() && r.width() < 8.0 && r.height() > 40.0 {
+            if label.is_empty() && r.width() <= 12.0 && r.height() > 40.0 {
                 resizers += 1;
                 continue;
             }
@@ -376,7 +391,8 @@ fn sweep(zoom: f32, size: Vec2) -> Vec<String> {
                 skipped += 1;
                 continue;
             }
-            if !screen.contains(r.center()) {
+            // behind the status bar, or past the page's right margin, is out of view
+            if !screen.contains(r.center()) || r.center().y > screen.bottom() - crate::style::tok::STATUS || r.center().x > screen.right() - 16.0 {
                 hidden += 1;
                 continue;
             }
@@ -395,7 +411,7 @@ fn sweep(zoom: f32, size: Vec2) -> Vec<String> {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.click_at(target.center())));
             if res.is_err() {
                 fails.push(format!("{label}: panicked"));
-            } else if !h.clicked.iter().any(|c| *c == label) {
+            } else if !h.clicked.contains(&label) {
                 fails.push(format!("{label:?} at {:.0},{:.0} {:.0}x{:.0}: the press went to {:?}", target.left(), target.top(), target.width(), target.height(), h.clicked));
             } else {
                 ok += 1;
@@ -485,11 +501,14 @@ fn sales_detail_filters_and_figures() {
         assert_eq!(h.app.s_search, "境外系統");
         h.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert!(h.has("50,000") && h.has("篩選中"), "only the 零稅率 invoice");
-        // a press on 只看免稅 on the card filters, and the card keeps its other rows
+        // a press on 免稅 in the strip filters, and the strip keeps its other cells
         h.click("清除篩選");
-        h.click("只看免稅");
+        let rep = h.app.sales_ds.as_ref().unwrap().sales.as_ref().unwrap();
+        let count = |f: fn(&sales::SalesCalc) -> bool| rep.calcs.iter().filter(|c| c.included && f(c)).count();
+        let (n_tax, n_zero, n_ex) = (count(|c| c.untaxed != 0 || c.tax != 0), count(|c| c.zero_rated != 0), count(|c| c.exempt != 0));
+        h.click(&format!("免稅 {n_ex} 張"));
         assert_eq!(h.app.s_part, Some(taxview::Part::Exempt));
-        assert!(h.has("只看應稅") && h.has("只看零稅率"));
+        assert!(h.has(&format!("應稅 {n_tax} 張")) && h.has(&format!("零稅率 {n_zero} 張")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -512,7 +531,8 @@ fn purchase_figures_follow_filters() {
     }
     assert_eq!(h.app.p_search, "影印紙");
     h.key(egui::Key::Escape, egui::Modifiers::NONE);
-    assert!(h.has("篩選中"));
+    assert_eq!(h.app.p_search, "影印紙", "Esc in the box leaves the search");
+    assert!(h.has("篩選中"), "{:?}", h.nodes.iter().map(|n| n.0.clone()).filter(|t| t.contains("篩") || t.contains("張")).collect::<Vec<_>>());
     let shown = h.app.last_idx.len();
     assert!(shown > 0 && shown < n_all);
     assert!(h.has(&format!("全部 {shown} 張")), "the tiles follow the search");
@@ -544,7 +564,7 @@ fn undo_reverses_only_its_own_step() {
     h.app.tab = Tab::Covers;
     h.settle();
     // move, then type on the paper: the typing is a newer change, so 復原 goes away
-    h.click_nth("往後（Alt+↓）", 0);
+    h.click_row_button("往後（Alt+↓）", 0);
     assert_eq!(h.order(), ids(&["2", "1", "3", "4", "5"]));
     assert!(h.has("復原上一步"));
     let sel = h.app.ui_covers.sel;
@@ -569,9 +589,9 @@ fn undo_reverses_only_its_own_step() {
     assert_eq!(h.app.covers.list[sel].note, "留下", "the typed note stays");
     // two moves: 復原 reverses only the second
     let before = h.order();
-    h.click_nth("往後（Alt+↓）", 2);
+    h.click_row_button("往後（Alt+↓）", 2);
     let after_first = h.order();
-    h.click_nth("往前（Alt+↑）", 4);
+    h.click_row_button("往前（Alt+↑）", 4);
     assert_ne!(h.order(), after_first);
     h.click("復原上一步");
     assert_eq!(h.order(), after_first, "only the last move is reversed");
@@ -588,4 +608,112 @@ fn undo_reverses_only_its_own_step() {
     let saved = crate::cover::Covers::load().0;
     assert_eq!(saved.list, full);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn esc_steps_back_one_thing_at_a_time() {
+    let _g = crate::config::TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fresh_dir("esc_steps");
+    let mut h = seeded_app(&dir, 1.0, Vec2::new(1366.0, 768.0));
+    h.app.cfg.subject = "99990004".into();
+    h.app.recompute();
+    h.app.tab = Tab::Purchase;
+    h.settle();
+    let r = h.find("搜尋進項");
+    h.click_at(r.center());
+    h.type_text("影印紙");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE); // leaves the box only
+    assert_eq!(h.app.p_search, "影印紙");
+    h.key(egui::Key::ArrowDown, egui::Modifiers::NONE); // picks the first row: the detail pane opens
+    h.key(egui::Key::Space, egui::Modifiers::NONE); // and ticks it
+    assert!(h.app.selected.is_some() && h.app.ticked.len() == 1);
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.selected.is_none() && h.app.ticked.len() == 1 && h.app.p_search == "影印紙", "first the pane");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.ticked.is_empty() && h.app.p_search == "影印紙", "then the ticks");
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.app.p_search.is_empty(), "then the search");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_move_and_batch_nature_with_undo() {
+    let _g = crate::config::TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fresh_dir("batch_move");
+    let mut h = seeded_app(&dir, 1.0, Vec2::new(1366.0, 768.0));
+    h.app.cfg.subject = "99990004".into();
+    h.app.auto_next = false;
+    h.app.recompute();
+    h.app.tab = Tab::Purchase;
+    h.settle();
+    // tick the first two rows from the keyboard and press 2: both become 不可扣
+    for _ in 0..2 {
+        h.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        h.key(egui::Key::Space, egui::Modifiers::NONE);
+    }
+    let picked: Vec<usize> = h.app.ticked.iter().copied().collect();
+    assert_eq!(picked.len(), 2);
+    h.key(egui::Key::Num2, egui::Modifiers::NONE);
+    assert!(picked.iter().all(|&i| h.app.finals[i].cat == Cat::No), "both moved to 不可扣: {:?}", picked.iter().map(|&i| (h.app.finals[i].cat, h.app.finals[i].moved)).collect::<Vec<_>>());
+    assert!(h.app.ticked.is_empty());
+    // the batch 性質 change and its 復原 put every invoice back as it was
+    let before: Vec<Nature> = picked.iter().map(|&i| h.app.finals[i].nature).collect();
+    h.app.set_nature_batch(&picked, Nature::Asset);
+    assert!(picked.iter().all(|&i| h.app.finals[i].nature == Nature::Asset));
+    h.settle();
+    h.click("復原");
+    assert_eq!(picked.iter().map(|&i| h.app.finals[i].nature).collect::<Vec<_>>(), before, "復原 puts 性質 back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two files imported at once, in either order, onto nothing or onto loaded data: while they are
+/// read every page is drawn every frame, and nothing panics or shows half the data.
+#[test]
+fn importing_two_files_while_every_page_draws() {
+    let _g = crate::config::TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let s = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (sales, purchase) = (s.join("99990004_銷項_範例.xlsx"), s.join("99990004_進項_範例.xlsx"));
+    let tabs = [Tab::Sales, Tab::Purchase, Tab::Checks, Tab::Covers, Tab::Clients, Tab::BizDb, Tab::Rules];
+    for (k, (order, preload)) in [(vec![sales.clone(), purchase.clone()], false), (vec![purchase.clone(), sales.clone()], false), (vec![sales.clone(), purchase.clone()], true)].into_iter().enumerate()
+    {
+        let dir = fresh_dir(&format!("two_files_{k}"));
+        let mut h = if preload { seeded_app(&dir, 1.0, Vec2::new(1366.0, 768.0)) } else { H::new(&dir, 1.0, Vec2::new(1366.0, 768.0)) };
+        h.app.cfg.subject = "99990004".into();
+        if preload {
+            // a row picked and a filter set on the old data, as he would have
+            h.app.tab = Tab::Purchase;
+            h.settle();
+            h.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+        h.app.import_files(order);
+        let mut frames = 0;
+        while h.app.import_job.is_some() || !h.app.import_queue.is_empty() {
+            for t in tabs {
+                h.app.tab = t;
+                h.frame(Vec::new());
+                // whatever the pages show mid-import is a whole state, never half of one
+                if let Some(l) = &h.app.purchase_ds {
+                    assert_eq!(l.judges.len(), l.ds.invoices.len(), "case {k}");
+                    assert_eq!(h.app.finals.len(), l.ds.invoices.len(), "case {k}");
+                }
+                if let Some(l) = &h.app.sales_ds {
+                    assert!(l.sales.is_some(), "case {k}");
+                }
+            }
+            frames += 1;
+            assert!(frames < 2000, "case {k}: import never finished");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for t in tabs {
+            h.app.tab = t;
+            h.settle();
+        }
+        assert!(h.app.sales_ds.as_ref().is_some_and(|l| l.sales.is_some()), "case {k}: 銷項 in");
+        let n = h.app.purchase_ds.as_ref().map(|l| l.ds.invoices.len()).unwrap_or(0);
+        assert!(n > 0 && h.app.finals.len() == n, "case {k}: 進項 in");
+        // the cover figures count the 進項 that came in
+        let e = h.app.current_cover().unwrap();
+        assert!(e.in_yes.count + e.in_no.count > 0, "case {k}: cover counts 進項");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

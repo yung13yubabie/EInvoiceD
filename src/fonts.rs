@@ -12,35 +12,35 @@ fn candidates(custom: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = custom {
         out.push(p.to_path_buf());
     }
-    if let Some(dir) = crate::config::exe_dir() {
-        if let Ok(rd) = std::fs::read_dir(dir.join("fonts")) {
-            let mut v: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.extension().map_or(false, |e| {
-                        let e = e.to_string_lossy().to_lowercase();
-                        e == "ttf" || e == "otf" || e == "ttc"
-                    })
+    if let Some(dir) = crate::config::exe_dir()
+        && let Ok(rd) = std::fs::read_dir(dir.join("fonts"))
+    {
+        let mut v: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|e| {
+                    let e = e.to_string_lossy().to_lowercase();
+                    e == "ttf" || e == "otf" || e == "ttc"
                 })
-                .collect();
-            v.sort();
-            out.extend(v);
-        }
+            })
+            .collect();
+        v.sort();
+        out.extend(v);
     }
     if cfg!(windows) {
         let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let f = windir.join("Fonts");
         for name in [
-            "msjh.ttc",     // Microsoft JhengHei (Traditional Chinese), Vista+
-            "msjh.ttf",     // Windows 7 ships it as .ttf
-            "msyh.ttc",     // Microsoft YaHei (Simplified)
+            "msjh.ttc", // Microsoft JhengHei (Traditional Chinese), Vista+
+            "msjh.ttf", // Windows 7 ships it as .ttf
+            "msyh.ttc", // Microsoft YaHei (Simplified)
             "msyh.ttf",
-            "mingliu.ttc",  // MingLiU
-            "simsun.ttc",   // SimSun
-            "YuGothM.ttc",  // Yu Gothic (Japanese)
+            "mingliu.ttc", // MingLiU
+            "simsun.ttc",  // SimSun
+            "YuGothM.ttc", // Yu Gothic (Japanese)
             "meiryo.ttc",
-            "malgun.ttf",   // Korean
+            "malgun.ttf", // Korean
         ] {
             out.push(f.join(name));
         }
@@ -64,7 +64,7 @@ pub fn install(ctx: &egui::Context, custom: Option<&Path>) -> Option<PathBuf> {
     let mut fonts = FontDefinitions::default();
     // line icons (Phosphor, MIT) mixed into ordinary text
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    
+
     let mut used = None;
     for path in candidates(custom) {
         let Ok(bytes) = std::fs::read(&path) else { continue };

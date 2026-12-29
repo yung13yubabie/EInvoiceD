@@ -22,7 +22,103 @@ impl Kind {
 pub struct Sheet {
     pub name: String, // the sheet's name in the source file (e.g. btb411w_xls1)
     pub headers: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Rows,
+}
+
+/// Every cell of a sheet in one text buffer, with the end of each cell and the first cell of each row.
+/// One `String` per cell cost about 50 bytes on top of the text; 30,000 invoices have nearly 3 million cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    text: String,
+    ends: Vec<u32>,
+    starts: Vec<u32>,
+}
+
+/// One row of [`Rows`].
+#[derive(Clone, Copy)]
+pub struct Row<'a> {
+    rows: &'a Rows,
+    a: usize,
+    b: usize,
+}
+
+impl<'a> Row<'a> {
+    pub fn len(&self) -> usize {
+        self.b - self.a
+    }
+    pub fn get(&self, k: usize) -> Option<&'a str> {
+        if k >= self.len() {
+            return None;
+        }
+        let i = self.a + k;
+        let start = if i == 0 { 0 } else { self.rows.ends[i - 1] as usize };
+        Some(&self.rows.text[start..self.rows.ends[i] as usize])
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &'a str> + 'a {
+        let r = *self;
+        (0..r.len()).map(move |k| r.get(k).unwrap_or(""))
+    }
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+    pub fn row(&self, i: usize) -> Row<'_> {
+        let a = self.starts[i] as usize;
+        let b = self.starts.get(i + 1).map(|x| *x as usize).unwrap_or(self.ends.len());
+        Row { rows: self, a, b }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = Row<'_>> {
+        (0..self.len()).map(|i| self.row(i))
+    }
+    /// Adds a row. Fails only past 4 GB of text or 4 billion cells, far beyond any platform export.
+    pub fn push<'s>(&mut self, cells: impl IntoIterator<Item = &'s str>) -> Result<(), String> {
+        let too_big = || "檔案太大，超過 4 GB 的文字".to_string();
+        self.starts.push(u32::try_from(self.ends.len()).map_err(|_| too_big())?);
+        for c in cells {
+            self.text.push_str(c);
+            self.ends.push(u32::try_from(self.text.len()).map_err(|_| too_big())?);
+        }
+        Ok(())
+    }
+    /// The rows that `keep` accepts, in order.
+    pub fn filtered(&self, mut keep: impl FnMut(Row<'_>) -> bool) -> Rows {
+        let mut out = Rows::default();
+        for r in self.iter() {
+            if keep(r) {
+                // the source already fits, so the copy does too
+                let _ = out.push(r.iter());
+            }
+        }
+        out
+    }
+    pub fn extend_from(&mut self, other: &Rows, mut keep: impl FnMut(Row<'_>) -> bool) -> Result<(), String> {
+        for r in other.iter() {
+            if keep(r) {
+                self.push(r.iter())?;
+            }
+        }
+        Ok(())
+    }
+    pub fn shrink_to_fit(&mut self) {
+        self.text.shrink_to_fit();
+        self.ends.shrink_to_fit();
+        self.starts.shrink_to_fit();
+    }
+}
+
+impl FromIterator<Vec<String>> for Rows {
+    fn from_iter<I: IntoIterator<Item = Vec<String>>>(it: I) -> Rows {
+        let mut out = Rows::default();
+        for r in it {
+            let _ = out.push(r.iter().map(String::as_str));
+        }
+        out
+    }
 }
 
 impl Sheet {
@@ -54,7 +150,8 @@ pub struct Invoice {
     pub row: usize, // index in the 表頭 sheet
     pub number: String,
     pub buyer_mark: String, // 買受人註記
-    pub format: String,     // 格式代號
+    #[allow(dead_code)] // read from the file and kept with the invoice; nothing uses it yet
+    pub format: String, // 格式代號
     pub status: String,     // 發票狀態
     pub date: String,       // 發票日期 (YYYY-MM-DD HH:MM:SS)
     pub buyer_id: String,
@@ -124,7 +221,7 @@ pub fn fmt_money(v: i64) -> String {
     let s = v.abs().to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -142,7 +239,7 @@ mod tests {
         assert_eq!(round_div(147000 * 5, 105), 7000);
         assert_eq!(round_div(100 * 100, 105), 95); // 95.238
         assert_eq!(round_div(100 * 5, 105), 5); // 4.76
-        assert_eq!(round_div(21 * 5 / 1, 210), 1); // 0.5 rounds up
+        assert_eq!(round_div(21 * 5, 210), 1); // 0.5 rounds up
         assert_eq!(round_div(-100 * 100, 105), -95);
         assert_eq!(period_of("2026-12-07 13:00:00"), Some((115, 11)));
         assert_eq!(period_label((115, 11)), "115年11-12月");

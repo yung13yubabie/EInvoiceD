@@ -9,6 +9,27 @@ use std::time::{Duration, Instant};
 
 pub use egui_phosphor::regular as ic;
 
+/// Design tokens: every size the pages use comes from here, so pages stay consistent.
+/// Spacing is on a 4 px grid; type uses four sizes (Fluent 2's caption, body, subtitle and a page title).
+pub mod tok {
+    pub const S1: f32 = 4.0;
+    pub const S2: f32 = 8.0;
+    pub const S3: f32 = 12.0;
+    pub const S4: f32 = 16.0;
+    pub const CAPTION: f32 = 12.0;
+    pub const BODY: f32 = 14.0;
+    pub const SUBTITLE: f32 = 16.0;
+    pub const TITLE: f32 = 20.0;
+    pub const CONTROL: f32 = 28.0;
+    pub const ROW: f32 = 28.0;
+    pub const HEAD_ROW: f32 = 30.0;
+    pub const TOPBAR: f32 = 44.0;
+    pub const STATUS: f32 = 26.0;
+    pub const NAV: f32 = 184.0;
+    pub const RADIUS: u8 = 4;
+    pub const RADIUS_POPUP: u8 = 6;
+}
+
 pub fn accent(dark: bool) -> Color32 {
     if dark { Color32::from_rgb(0x5C, 0xC8, 0xC0) } else { Color32::from_rgb(0x0E, 0x7C, 0x86) }
 }
@@ -53,9 +74,14 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         ctx.style_mut_of(theme, |s| {
             let acc = accent(dark);
             s.animation_time = 0.14;
-            s.spacing.item_spacing = Vec2::new(8.0, 6.0);
-            s.spacing.button_padding = Vec2::new(10.0, 4.0);
-            s.spacing.interact_size.y = 26.0;
+            s.spacing.item_spacing = Vec2::new(tok::S2, 6.0);
+            s.spacing.button_padding = Vec2::new(tok::S3 - 2.0, 3.0);
+            s.spacing.interact_size.y = tok::CONTROL;
+            for (st, size) in [(egui::TextStyle::Body, tok::BODY), (egui::TextStyle::Button, tok::BODY), (egui::TextStyle::Small, tok::CAPTION), (egui::TextStyle::Heading, tok::TITLE)] {
+                if let Some(f) = s.text_styles.get_mut(&st) {
+                    f.size = size;
+                }
+            }
             s.spacing.scroll = egui::style::ScrollStyle::floating();
             // labels must not swallow clicks meant for table rows
             s.interaction.selectable_labels = false;
@@ -86,17 +112,18 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
                 v.warn_fg_color = rgb(0x9A, 0x5B, 0x00);
                 v.error_fg_color = rgb(0xB3, 0x26, 0x1E);
             }
-            v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 34 }) };
-            v.popup_shadow = egui::Shadow { offset: [0, 5], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 28 }) };
+            // one soft shadow, only on things that float (dialogs, menus, toasts)
+            v.window_shadow = egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 26 }) };
+            v.popup_shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 80 } else { 22 }) };
             v.hyperlink_color = acc;
             v.selection.bg_fill = acc.gamma_multiply(if dark { 0.30 } else { 0.20 });
             // text on a selected row uses this colour: a deeper teal, so it reads at 4.5:1 or better on the selected fill
             v.selection.stroke = Stroke::new(1.0, if dark { rgb(0xA6, 0xEC, 0xE6) } else { rgb(0x0A, 0x5A, 0x61) });
             v.text_cursor.stroke = Stroke::new(2.0, acc);
-            v.window_corner_radius = CornerRadius::same(10);
-            v.menu_corner_radius = CornerRadius::same(8);
+            v.window_corner_radius = CornerRadius::same(tok::RADIUS_POPUP);
+            v.menu_corner_radius = CornerRadius::same(tok::RADIUS_POPUP);
             for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-                w.corner_radius = CornerRadius::same(6);
+                w.corner_radius = CornerRadius::same(tok::RADIUS);
             }
             v.widgets.inactive.bg_stroke = Stroke::NONE;
             v.widgets.hovered.bg_stroke = Stroke::new(1.0, acc); // also the keyboard focus ring, so it must be easy to see
@@ -107,13 +134,14 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 }
 
 /// A side-navigation item: icon, label and an optional count badge.
-pub fn nav_item(ui: &mut Ui, selected: bool, icon: &str, label: &str, badge: Option<String>) -> Response {
+/// `badge` is (needs attention, text).
+pub fn nav_item(ui: &mut Ui, selected: bool, icon: &str, label: &str, badge: Option<(bool, String)>) -> Response {
     let dark = is_dark(ui);
     let acc = accent(dark);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     // named for screen readers (and the window tests), with its count when it has one
     let name = match &badge {
-        Some(b) => format!("{label}（{b}）"),
+        Some(b) => format!("{label}（{}）", b.1),
         None => label.to_string(),
     };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, &name));
@@ -125,66 +153,94 @@ pub fn nav_item(ui: &mut Ui, selected: bool, icon: &str, label: &str, badge: Opt
     } else {
         Color32::TRANSPARENT
     };
-    painter.rect_filled(rect, 7.0, bg);
+    painter.rect_filled(rect, tok::RADIUS, bg);
     if selected {
-        painter.rect_filled(egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 7.0), Vec2::new(3.0, rect.height() - 14.0)), 2.0, acc);
+        painter.rect_filled(egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 8.0), Vec2::new(3.0, rect.height() - 16.0)), 2.0, acc);
     }
-    let fg = if selected { acc } else { ui.visuals().text_color() };
-    painter.text(rect.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, icon, egui::FontId::proportional(18.0), fg);
-    painter.text(rect.left_center() + Vec2::new(42.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), fg);
+    let fg = ui.visuals().text_color();
+    painter.text(rect.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, icon, egui::FontId::proportional(16.0), if selected { acc } else { ui.visuals().weak_text_color() });
+    painter.text(rect.left_center() + Vec2::new(36.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(tok::BODY), fg);
+    // a count, in small text: what still needs him (人工判斷, open checks) in the 人工 colour, other counts grey
     if let Some(b) = badge {
-        let galley = painter.layout_no_wrap(b, egui::FontId::proportional(12.0), Color32::WHITE);
-        let w = galley.size().x + 12.0;
-        let r = egui::Rect::from_center_size(rect.right_center() - Vec2::new(10.0 + w / 2.0, 0.0), Vec2::new(w, 18.0));
-        painter.rect_filled(r, 9.0, cat_color(Cat::Manual, dark));
-        painter.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        let col = if b.0 { cat_color(Cat::Manual, dark) } else { ui.visuals().weak_text_color() };
+        painter.text(rect.right_center() - Vec2::new(8.0, 0.0), Align2::RIGHT_CENTER, b.1, egui::FontId::proportional(tok::CAPTION), col);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A number tile: small caption, big figure, optional sub line. Clickable when `sel` is Some.
-pub fn tile(ui: &mut Ui, width: f32, caption: &str, value: &str, sub: &str, color: Option<Color32>, sel: Option<bool>) -> Response {
+/// One cell of a figure strip: caption, optional colour dot, the figure and a small note.
+pub struct StripCell<'a> {
+    pub caption: &'a str,
+    pub dot: Option<Color32>,
+    pub value: String,
+    pub sub: String,
+}
+
+/// A row of figures joined in one frame; each cell is also a filter. Returns the cell pressed.
+/// `sel` marks the cell in effect with a line under it.
+pub fn strip(ui: &mut Ui, id: &str, cells: &[StripCell], sel: Option<usize>) -> Option<usize> {
     let dark = is_dark(ui);
     let v = ui.visuals().clone();
-    let selected = sel == Some(true);
-    let stroke = if selected { Stroke::new(1.5, color.unwrap_or(accent(dark))) } else { v.window_stroke };
-    let frame = egui::Frame::new().fill(v.window_fill).stroke(stroke).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10));
-    let r = frame
-        .show(ui, |ui| {
-            ui.set_width(width - 28.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let cap = RichText::new(caption).size(13.0).color(color.unwrap_or(v.weak_text_color()));
-                ui.label(cap);
-                // a very large figure shrinks to stay inside its tile
-                let mut size = 22.0;
-                while size > 13.0 && value.chars().count() as f32 * size * 0.58 > width - 28.0 {
-                    size -= 1.0;
-                }
-                ui.label(RichText::new(value).size(size).strong().color(color.unwrap_or(v.strong_text_color())));
-                if !sub.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(sub).size(12.0).weak()).truncate()).on_hover_text(sub);
-                }
-            });
-        })
-        .response;
-    if sel.is_some() {
-        let r = ui.interact(r.rect, ui.scope_id().with(("tile", caption)), Sense::click());
-        let name = format!("{caption} {value}");
-        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel.unwrap_or(false), &name));
-        return r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = 50.0;
+    let w = ui.available_width();
+    // cells stop growing past 260 px, so on a wide window the figures stay close together
+    let cw = (w / cells.len().max(1) as f32).min(260.0);
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(cw * cells.len() as f32, h), Sense::hover());
+    let painter = ui.painter_at(outer.expand(1.0));
+    painter.rect(outer, CornerRadius::same(tok::RADIUS), v.window_fill, v.window_stroke, egui::StrokeKind::Inside);
+    let mut pressed = None;
+    for (k, c) in cells.iter().enumerate() {
+        let r = egui::Rect::from_min_size(Pos2::new(outer.left() + k as f32 * cw, outer.top()), Vec2::new(cw, h));
+        let resp = ui.interact(r, ui.scope_id().with((id, k)), Sense::click());
+        let name = format!("{} {}", c.caption, c.value);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel == Some(k), &name));
+        if resp.hovered() {
+            painter.rect_filled(r.shrink(1.0), CornerRadius::same(tok::RADIUS), v.faint_bg_color);
+        }
+        if resp.clicked() {
+            pressed = Some(k);
+        }
+        if k > 0 {
+            painter.vline(r.left(), (r.top() + 8.0)..=(r.bottom() - 8.0), v.window_stroke);
+        }
+        if sel == Some(k) {
+            painter.rect_filled(egui::Rect::from_min_size(Pos2::new(r.left() + 1.0, r.bottom() - 3.0), Vec2::new(cw - 2.0, 2.0)), 0.0, accent(dark));
+        }
+        let mut x = r.left() + tok::S3;
+        if let Some(d) = c.dot {
+            painter.circle_filled(Pos2::new(x + 3.0, r.top() + 15.0), 3.5, d);
+            x += 11.0;
+        }
+        painter.text(Pos2::new(x, r.top() + 15.0), Align2::LEFT_CENTER, c.caption, egui::FontId::proportional(tok::CAPTION + 1.0), v.weak_text_color());
+        // a very large figure shrinks to stay inside its cell
+        let mut size = tok::SUBTITLE + 1.0;
+        let mut g = painter.layout_no_wrap(c.value.clone(), egui::FontId::proportional(size), v.strong_text_color());
+        while size > 12.0 && g.size().x > cw - 2.0 * tok::S3 {
+            size -= 1.0;
+            g = painter.layout_no_wrap(c.value.clone(), egui::FontId::proportional(size), v.strong_text_color());
+        }
+        let bw = g.size().x;
+        painter.galley(Pos2::new(r.left() + tok::S3, r.top() + 24.0), g, v.strong_text_color());
+        if bw + 8.0 < cw - 2.0 * tok::S3 {
+            let sub = painter.layout_no_wrap(c.sub.clone(), egui::FontId::proportional(tok::CAPTION), v.weak_text_color());
+            if bw + 8.0 + sub.size().x <= cw - tok::S3 {
+                painter.galley(Pos2::new(r.left() + tok::S3 + bw + 8.0, r.top() + 35.0 - sub.size().y / 2.0), sub, v.weak_text_color());
+            }
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if c.sub.is_empty() { c.caption.to_string() } else { format!("{}：{} {}", c.caption, c.value, c.sub) });
     }
-    r
+    pressed
 }
 
 /// Coloured pill for a 進項 class.
 pub fn cat_chip(ui: &mut Ui, c: Cat, moved: bool) -> Response {
     let dark = is_dark(ui);
     let col = cat_color(c, dark);
-    let text = format!("{} {}{}", cat_icon(c), c.label(), if moved { "＊" } else { "" });
+    // a pale fill and the label; no icon, since the colour and the word already say it
+    let text = format!("{}{}", c.label(), if moved { "＊" } else { "" });
     egui::Frame::new()
-        .fill(col.gamma_multiply(if dark { 0.18 } else { 0.12 }))
-        .corner_radius(10.0)
+        .fill(col.gamma_multiply(if dark { 0.16 } else { 0.09 }))
+        .corner_radius(3)
         .inner_margin(egui::Margin::symmetric(7, 1))
         .show(ui, |ui| ui.label(RichText::new(text).color(col).size(13.0)))
         .response
@@ -210,8 +266,14 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, hint: &str) {
     });
 }
 
-pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
-    ui.label(RichText::new(format!("{icon}  {title}")).size(21.0).strong());
+/// The page's title with its scope in small grey text beside it.
+pub fn page_title(ui: &mut Ui, title: &str, scope: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(tok::TITLE).strong());
+        if !scope.is_empty() {
+            ui.add(egui::Label::new(RichText::new(scope).size(tok::CAPTION).weak()).truncate());
+        }
+    });
 }
 
 // ------------------------------------------------------------------ toasts
@@ -257,7 +319,7 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>) {
                 .fill(v.window_fill)
                 .stroke(v.window_stroke)
                 .shadow(v.popup_shadow)
-                .corner_radius(10.0)
+                .corner_radius(tok::RADIUS_POPUP)
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_max_width(420.0);

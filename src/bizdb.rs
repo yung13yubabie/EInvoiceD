@@ -10,54 +10,127 @@ use flate2::write::DeflateEncoder;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 const MAGIC: &[u8; 6] = b"EIDB01";
 
-#[derive(Clone, Copy, Debug)]
+/// Records per compressed block. One block is about 100 KB unpacked and takes well under a
+/// millisecond to unpack, so a lookup stays instant while the whole set stays packed in memory.
+const BLOCK: usize = 4096;
+
+/// One record as stored in a block.
+#[derive(Clone, Debug)]
 struct Rec {
-    id: u32,
-    name_off: u32,
-    name_len: u32,
+    name: String,
     ind: [u32; 4], // 0 = none
 }
 
+/// The 1.7 million records: the sorted 統編 list stays unpacked for lookups; names and 行業 are
+/// kept in deflate-packed blocks of [`BLOCK`] records (about 20 MB instead of about 80 MB).
 #[derive(Default)]
 pub struct BizDb {
-    recs: Vec<Rec>, // sorted by id
-    names: String,
+    ids: Vec<u32>, // sorted
+    blocks: Vec<Vec<u8>>,
     pub industries: HashMap<u32, String>,
-    pub source: String, // file name + import date
+    pub source: String,
+    /// records already looked up; an import looks up the same few hundred sellers again and again
+    memo: Mutex<HashMap<u32, Rec>>,
 }
 
 pub struct Entry<'a> {
     pub id: String,
-    pub name: &'a str,
+    pub name: String,
     pub industries: Vec<(String, &'a str)>, // (6-digit code, name)
+}
+
+/// Packs records (already in 統編 order) into blocks.
+#[derive(Default)]
+struct Builder {
+    ids: Vec<u32>,
+    blocks: Vec<Vec<u8>>,
+    raw: Vec<u8>,
+}
+
+impl Builder {
+    fn push(&mut self, id: u32, name: &str, ind: [u32; 4]) {
+        self.ids.push(id);
+        let _ = put_str(&mut self.raw, name);
+        let k = ind.iter().filter(|c| **c != 0).count() as u8;
+        self.raw.push(k);
+        for c in ind.iter().filter(|c| **c != 0) {
+            self.raw.extend_from_slice(&c.to_le_bytes());
+        }
+        if self.ids.len().is_multiple_of(BLOCK) {
+            self.seal();
+        }
+    }
+    fn seal(&mut self) {
+        if self.raw.is_empty() {
+            return;
+        }
+        let mut e = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        let _ = e.write_all(&self.raw);
+        self.blocks.push(e.finish().unwrap_or_default());
+        self.raw.clear();
+    }
+    fn finish(mut self, industries: HashMap<u32, String>, source: String) -> BizDb {
+        self.seal();
+        self.ids.shrink_to_fit();
+        BizDb { ids: self.ids, blocks: self.blocks, industries, source, memo: Mutex::new(HashMap::new()) }
+    }
 }
 
 impl BizDb {
     pub fn len(&self) -> usize {
-        self.recs.len()
+        self.ids.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.recs.is_empty()
+        self.ids.is_empty()
     }
 
-    fn entry(&self, r: &Rec) -> Entry<'_> {
-        let name = &self.names[r.name_off as usize..(r.name_off + r.name_len) as usize];
-        let industries = r
-            .ind
-            .iter()
-            .filter(|c| **c != 0)
-            .map(|c| (format!("{c:06}"), self.industries.get(c).map(|s| s.as_str()).unwrap_or("")))
-            .collect();
-        Entry { id: format!("{:08}", r.id), name, industries }
+    /// Unpacks block `b`. Blocks are built here, so a bad one only means a damaged file: it reads as empty.
+    fn block(&self, b: usize) -> Vec<Rec> {
+        let Some(packed) = self.blocks.get(b) else { return Vec::new() };
+        let mut d = DeflateDecoder::new(&packed[..]);
+        let n = (self.ids.len() - b * BLOCK).min(BLOCK);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let Ok(name) = get_str(&mut d) else { break };
+            let mut k = [0u8; 1];
+            if d.read_exact(&mut k).is_err() || k[0] > 4 {
+                break;
+            }
+            let mut ind = [0u32; 4];
+            for slot in ind.iter_mut().take(k[0] as usize) {
+                *slot = get_u32(&mut d).unwrap_or(0);
+            }
+            out.push(Rec { name, ind });
+        }
+        out
+    }
+
+    fn entry(&self, id: u32, r: &Rec) -> Entry<'_> {
+        let industries = r.ind.iter().filter(|c| **c != 0).map(|c| (format!("{c:06}"), self.industries.get(c).map(|s| s.as_str()).unwrap_or(""))).collect();
+        Entry { id: format!("{id:08}"), name: r.name.clone(), industries }
+    }
+
+    fn rec_at(&self, i: usize) -> Option<Rec> {
+        let id = *self.ids.get(i)?;
+        if let Some(r) = self.memo.lock().ok().and_then(|m| m.get(&id).cloned()) {
+            return Some(r);
+        }
+        let r = self.block(i / BLOCK).into_iter().nth(i % BLOCK)?;
+        if let Ok(mut m) = self.memo.lock() {
+            m.insert(id, r.clone());
+        }
+        Some(r)
     }
 
     pub fn get(&self, id: &str) -> Option<Entry<'_>> {
         let n: u32 = id.trim().parse().ok()?;
-        let i = self.recs.binary_search_by_key(&n, |r| r.id).ok()?;
-        Some(self.entry(&self.recs[i]))
+        let i = self.ids.binary_search(&n).ok()?;
+        let r = self.rec_at(i)?;
+        Some(self.entry(n, &r))
     }
 
     /// Search by 統編 prefix or name substring.
@@ -67,18 +140,24 @@ impl BizDb {
             return Vec::new();
         }
         if q.bytes().all(|b| b.is_ascii_digit()) {
-            if q.len() == 8 {
+            if q.len() >= 8 {
                 return self.get(q).into_iter().collect();
             }
-            return self.recs.iter().filter(|r| format!("{:08}", r.id).starts_with(q)).take(limit).map(|r| self.entry(r)).collect();
+            // the 統編 that start with these digits are one run of the sorted list
+            let scale = 10u64.pow(8 - q.len() as u32);
+            let lo = q.parse::<u64>().unwrap_or(0) * scale;
+            let from = self.ids.partition_point(|&x| (x as u64) < lo);
+            let to = self.ids.partition_point(|&x| (x as u64) < lo + scale);
+            return (from..to).take(limit).filter_map(|i| self.rec_at(i).map(|r| self.entry(self.ids[i], &r))).collect();
         }
         let mut out = Vec::new();
-        for r in &self.recs {
-            let name = &self.names[r.name_off as usize..(r.name_off + r.name_len) as usize];
-            if name.contains(q) {
-                out.push(self.entry(r));
-                if out.len() >= limit {
-                    break;
+        for b in 0..self.blocks.len() {
+            for (k, r) in self.block(b).into_iter().enumerate() {
+                if r.name.contains(q) {
+                    out.push(self.entry(self.ids[b * BLOCK + k], &r));
+                    if out.len() >= limit {
+                        return out;
+                    }
                 }
             }
         }
@@ -100,15 +179,16 @@ impl BizDb {
                 e.write_all(&c.to_le_bytes())?;
                 put_str(&mut e, n)?;
             }
-            e.write_all(&(self.recs.len() as u32).to_le_bytes())?;
-            for r in &self.recs {
-                e.write_all(&r.id.to_le_bytes())?;
-                let name = &self.names[r.name_off as usize..(r.name_off + r.name_len) as usize];
-                put_str(&mut e, name)?;
-                let k = r.ind.iter().filter(|c| **c != 0).count() as u8;
-                e.write_all(&[k])?;
-                for c in r.ind.iter().filter(|c| **c != 0) {
-                    e.write_all(&c.to_le_bytes())?;
+            e.write_all(&(self.ids.len() as u32).to_le_bytes())?;
+            for b in 0..self.blocks.len() {
+                for (k, r) in self.block(b).iter().enumerate() {
+                    e.write_all(&self.ids[b * BLOCK + k].to_le_bytes())?;
+                    put_str(&mut e, &r.name)?;
+                    let n = r.ind.iter().filter(|c| **c != 0).count() as u8;
+                    e.write_all(&[n])?;
+                    for c in r.ind.iter().filter(|c| **c != 0) {
+                        e.write_all(&c.to_le_bytes())?;
+                    }
                 }
             }
             e.finish()?.flush()?;
@@ -134,9 +214,8 @@ impl BizDb {
             industries.insert(c, get_str(&mut d).map_err(bad)?);
         }
         let n = get_u32(&mut d).map_err(bad)? as usize;
-        // the count comes from the file: don't trust it for allocation (Taiwan has under 2 million)
-        let mut recs = Vec::with_capacity(n.min(4_000_000));
-        let mut names = String::with_capacity(n.min(4_000_000) * 30);
+        let mut out = Builder::default();
+        let mut last: Option<u32> = None;
         for _ in 0..n {
             let id = get_u32(&mut d).map_err(bad)?;
             let name = get_str(&mut d).map_err(bad)?;
@@ -149,11 +228,14 @@ impl BizDb {
             for j in 0..k[0] as usize {
                 ind[j] = get_u32(&mut d).map_err(bad)?;
             }
-            let off = names.len() as u32;
-            names.push_str(&name);
-            recs.push(Rec { id, name_off: off, name_len: name.len() as u32, ind });
+            // lookups need 統編 order; this program always writes it so
+            if last.is_some_and(|l| l >= id) {
+                return Err("統編資料庫檔壞了：順序不對".into());
+            }
+            last = Some(id);
+            out.push(id, &name, ind);
         }
-        Ok(BizDb { recs, names, industries, source })
+        Ok(out.finish(industries, source))
     }
 
     /// Builds the index from the 財政部 CSV (UTF-8 or Big5) or a zip holding it.
@@ -163,9 +245,7 @@ impl BizDb {
         let f = std::fs::File::open(path).map_err(|e| format!("打不開：{e}"))?;
         let mut db = if is_zip {
             let mut z = zip::ZipArchive::new(f).map_err(|e| format!("壓縮檔打不開：{e}"))?;
-            let idx = (0..z.len())
-                .find(|&i| z.by_index(i).map(|e| e.name().is_ok_and(|n| n.to_lowercase().ends_with(".csv"))).unwrap_or(false))
-                .ok_or("壓縮檔裡沒有 CSV")?;
+            let idx = (0..z.len()).find(|&i| z.by_index(i).map(|e| e.name().is_ok_and(|n| n.to_lowercase().ends_with(".csv"))).unwrap_or(false)).ok_or("壓縮檔裡沒有 CSV")?;
             let entry = z.by_index(idx).map_err(|e| e.to_string())?;
             from_reader(BufReader::with_capacity(1 << 20, entry), &mut progress)?
         } else {
@@ -250,7 +330,7 @@ fn parse_csv<R: Read>(r: R, progress: &mut impl FnMut(usize)) -> Result<BizDb, S
     let mut n = 0usize;
     while rd.read_byte_record(&mut rec).map_err(|e| e.to_string())? {
         n += 1;
-        if n % 50_000 == 0 {
+        if n.is_multiple_of(50_000) {
             progress(n);
         }
         let Some(id) = rec.get(ci).map(clean) else { continue };
@@ -286,15 +366,13 @@ fn parse_csv<R: Read>(r: R, progress: &mut impl FnMut(usize)) -> Result<BizDb, S
     }
     let mut ids: Vec<u32> = map.keys().copied().collect();
     ids.sort_unstable();
-    let mut recs = Vec::with_capacity(ids.len());
-    let mut names = String::new();
+    let mut out = Builder::default();
     for id in ids {
-        let (name, ind) = map.remove(&id).unwrap();
-        let off = names.len() as u32;
-        names.push_str(&name);
-        recs.push(Rec { id, name_off: off, name_len: name.len() as u32, ind });
+        if let Some((name, ind)) = map.remove(&id) {
+            out.push(id, &name, ind);
+        }
     }
-    Ok(BizDb { recs, names, industries, source: String::new() })
+    Ok(out.finish(industries, String::new()))
 }
 
 #[cfg(test)]
@@ -343,5 +421,51 @@ mod tests {
         std::fs::write(&p2, &b5).unwrap();
         let db3 = BizDb::import(&p2, |_| {}).unwrap();
         assert_eq!(db3.get("12345675").unwrap().name, "範例餐飲有限公司");
+    }
+
+    #[test]
+    fn blocks_hold_many_records_and_save_the_same_file() {
+        // 10,000 made-up 統編 span three blocks
+        let mut b = Builder::default();
+        for k in 0..10_000u32 {
+            b.push(10_000_000 + k * 7, &format!("範例公司{k}"), [561111, if k % 3 == 0 { 474111 } else { 0 }, 0, 0]);
+        }
+        let mut ind = HashMap::new();
+        ind.insert(561111, "餐館".to_string());
+        let db = b.finish(ind, "測試".into());
+        assert_eq!(db.len(), 10_000);
+        let e = db.get("10069993").unwrap(); // k = 9999
+        assert_eq!(e.name, "範例公司9999");
+        assert_eq!(e.industries[0], ("561111".to_string(), "餐館"));
+        assert!(db.get("10000001").is_none());
+        assert_eq!(db.search("範例公司4096", 5).len(), 1);
+        assert_eq!(db.search("100000", 50).len(), 15); // 10000000..10000099 step 7
+        let dir = std::env::temp_dir().join("eid_bizdb_blocks");
+        let _ = std::fs::create_dir_all(&dir);
+        let (p1, p2) = (dir.join("a.bin"), dir.join("b.bin"));
+        db.save(&p1).unwrap();
+        let back = BizDb::load(&p1).unwrap();
+        back.save(&p2).unwrap();
+        assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap());
+        assert_eq!(back.get("10034965").map(|e| e.name), Some("範例公司4995".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// EID_BIZDB_CHECK=path: a real database file loads and saves back to the very same bytes.
+    #[test]
+    #[ignore]
+    fn real_file_round_trip() {
+        let Ok(p) = std::env::var("EID_BIZDB_CHECK") else { return };
+        let t = std::time::Instant::now();
+        let db = BizDb::load(Path::new(&p)).unwrap();
+        let load_ms = t.elapsed().as_millis();
+        let out = std::env::temp_dir().join("eid_bizdb_real.bin");
+        db.save(&out).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), std::fs::read(&out).unwrap());
+        let packed: usize = db.blocks.iter().map(|b| b.len()).sum::<usize>() + db.ids.len() * 4;
+        let t = std::time::Instant::now();
+        let hits = db.search("保全", 200).len();
+        eprintln!("REAL {} records, load {load_ms} ms, packed {} MB, name search {} ms ({hits} hits)", db.len(), packed / 1_000_000, t.elapsed().as_millis());
+        let _ = std::fs::remove_file(&out);
     }
 }

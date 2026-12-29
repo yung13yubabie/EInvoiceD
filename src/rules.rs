@@ -56,12 +56,12 @@ impl Default for Rules {
             "伙食費",
         ));
         item_no.extend(many("旅遊 尾牙 春酒 聚餐 電影票 門票 健身 按摩 SPA 卡拉OK KTV", "員工福利或個人消費（營業稅法第19條）", "職工福利"));
+        item_no.extend(many("汽油 無鉛 加油 停車 臨停 車位 洗車 汽車保養 汽車美容 機油 輪胎 通行費 ETC 驗車", "可能是自用乘人小汽車的費用（營業稅法第19條）", "交通費"));
         item_no.extend(many(
-            "汽油 無鉛 加油 停車 臨停 車位 洗車 汽車保養 汽車美容 機油 輪胎 通行費 ETC 驗車",
-            "可能是自用乘人小汽車的費用（營業稅法第19條）",
-            "交通費",
+            "化妝品 保養品 香水 面膜 服飾 衣服 外套 上衣 長袖 短袖 襯衫 T恤 褲 裙 洋裝 帽子 毛帽 鴨舌帽 襪 鞋 包包 珠寶 精品 玩具",
+            "非供本業使用的個人物品（營業稅法第19條）",
+            "其他費用",
         ));
-        item_no.extend(many("化妝品 保養品 香水 面膜 服飾 衣服 外套 上衣 長袖 短袖 襯衫 T恤 褲 裙 洋裝 帽子 毛帽 鴨舌帽 襪 鞋 包包 珠寶 精品 玩具", "非供本業使用的個人物品（營業稅法第19條）", "其他費用"));
         let mut item_manual = Vec::new();
         item_manual.extend(many("柴油", "柴油：貨車可扣，自用乘人小汽車不可扣", "運費"));
         item_manual.extend(many("住宿 房費 機票 高鐵 車票", "出差可扣，旅遊不可扣", "旅費"));
@@ -81,16 +81,9 @@ impl Default for Rules {
         item_yes.extend(many("監視器 攝影機 對講機 感應器 門禁 警報 消防 滅火器 制服", "", "雜項購置"));
         item_yes.extend(many("報紙 雜誌 書籍 訂閱", "", "書報雜誌"));
         item_yes.extend(many("五金 工具 材料 零件 耗材 配件 電線 燈管 燈泡", "", "雜項購置"));
-        let vague = "商品 貨品 一批 雜項 其他 品名 物品 日用品 費用 消費 銷售 貨款 雜支 代收 項目 明細"
-            .split_whitespace()
-            .map(String::from)
-            .collect();
+        let vague = "商品 貨品 一批 雜項 其他 品名 物品 日用品 費用 消費 銷售 貨款 雜支 代收 項目 明細".split_whitespace().map(String::from).collect();
         let mut seller_no = Vec::new();
-        seller_no.extend(many(
-            "餐館 餐廳 小吃 飲料 咖啡 便當 早餐 速食 烘焙 麵包 糕餅 食品 茶 冰 飲酒 酒吧 酒館 夜店",
-            "賣方是餐飲食品業，趨近不可扣",
-            "伙食費",
-        ));
+        seller_no.extend(many("餐館 餐廳 小吃 飲料 咖啡 便當 早餐 速食 烘焙 麵包 糕餅 食品 茶 冰 飲酒 酒吧 酒館 夜店", "賣方是餐飲食品業，趨近不可扣", "伙食費"));
         seller_no.extend(many("美容 美髮 美甲 按摩 三溫暖 健身 遊樂 旅行 電影 遊戲 視聽歌唱 KTV", "賣方是休閒娛樂業，趨近不可扣", "職工福利"));
         seller_no.extend(many("加油 停車 洗車 汽車美容 嘟嘟房", "賣方是加油或停車業，可能是自用乘人小汽車費用", "交通費"));
         seller_no.extend(many("花卉 花店 珠寶 銀樓 服飾 化妝品 菸酒 禮品", "賣方行業趨近交際或個人用品", "交際費"));
@@ -108,18 +101,7 @@ impl Default for Rules {
         seller_yes.extend(many("五金 建材 機電 冷凍空調 水電工程 裝修 營造 工程 修理 維修", "", "修繕費"));
         seller_yes.extend(many("不動產租賃", "", "租金支出"));
         let cost = "進貨 原料 材料 物料 零件 半成品 加工 代工 外包 工程款 派遣".split_whitespace().map(String::from).collect();
-        Rules {
-            item_no,
-            item_manual,
-            item_yes,
-            vague,
-            seller_no,
-            seller_manual,
-            seller_yes,
-            cost,
-            asset_threshold: 80_000,
-            mark_conflict_to_manual: true,
-        }
+        Rules { item_no, item_manual, item_yes, vague, seller_no, seller_manual, seller_yes, cost, asset_threshold: 80_000, mark_conflict_to_manual: true }
     }
 }
 
@@ -205,9 +187,8 @@ pub fn segments(name: &str) -> Vec<String> {
 /// What may follow a keyword and still leave the keyword as the item's subject
 /// (清潔「服務費」, 影印紙「5包」); anything else after it (清潔「鹽」) makes the keyword a modifier.
 fn tail_ok(rest: &str) -> bool {
-    const SUFFIX: [&str; 23] = [
-        "收入", "服務費", "費用", "服務", "用品", "工程款", "工程", "耗材", "用具", "設備", "系統", "方案", "合約", "作業", "維護", "處理", "費", "劑", "組", "款", "案", "包", "箱",
-    ];
+    const SUFFIX: [&str; 23] =
+        ["收入", "服務費", "費用", "服務", "用品", "工程款", "工程", "耗材", "用具", "設備", "系統", "方案", "合約", "作業", "維護", "處理", "費", "劑", "組", "款", "案", "包", "箱"];
     let mut r = rest;
     loop {
         if r.is_empty() {
@@ -218,7 +199,8 @@ fn tail_ok(rest: &str) -> bool {
             continue;
         }
         let c = r.chars().next().unwrap();
-        if c.is_ascii_alphanumeric() || "一二三四五六七八九十百千兩第張包盒箱個支組入瓶罐卷捲片件台式份次月期年匣夾機器帶膜卡套架筒桶布刷袋粉液".contains(c) {
+        if c.is_ascii_alphanumeric() || "一二三四五六七八九十百千兩第張包盒箱個支組入瓶罐卷捲片件台式份次月期年匣夾機器帶膜卡套架筒桶布刷袋粉液".contains(c)
+        {
             r = &r[c.len_utf8()..];
             continue;
         }
