@@ -50,7 +50,7 @@ fn items_of(v: &crate::model::Invoice) -> Vec<String> {
 }
 
 impl App {
-    /// After a move to 可扣 or 不能扣: remember straight away when it is clear which items it
+    /// After a move to 可扣 or 不可扣: remember straight away when it is clear which items it
     /// is about, else ask which items to remember.
     pub(super) fn offer_remember(&mut self, i: usize, cat: Cat, always_ask: bool) {
         if cat == Cat::Manual {
@@ -74,13 +74,13 @@ impl App {
             self.apply_remember(names, cat, "調整");
             return;
         }
-        // 可扣: every item had to be deductible, so tick them all; 不能扣 with several items: he picks
+        // 可扣: every item had to be deductible, so tick them all; 不可扣 with several items: he picks
         let items = items.into_iter().map(|(n, _, vague)| (n, !vague && clear, vague)).collect();
         self.ui_learn.ask = Some(Ask { inv: i, cat, items });
     }
 
     /// After moving several ticked invoices at once: remember every clear case in one go;
-    /// invoices with several items moved to 不能扣 are left for him to tick one by one.
+    /// invoices with several items moved to 不可扣 are left for him to tick one by one.
     pub(super) fn offer_remember_bulk(&mut self, ids: &[usize], cat: Cat) {
         if cat == Cat::Manual || ids.is_empty() {
             return;
@@ -244,7 +244,7 @@ impl App {
             ui.label(RichText::new(format!("{} 記住哪些品名？", ic::BRAIN)).size(17.0).strong());
             ui.label(RichText::new(format!("發票 {number} 移到「{}」。勾的品名會記在這家客戶底下，下次直接判斷{}。", ask.cat.label(), ask.cat.label())).weak());
             if ask.cat == Cat::No && ask.items.len() > 1 {
-                ui.label(RichText::new("只勾不能扣的那幾項。沒勾的不會記，下次照規則判斷。整張發票只要有一項不能扣，還是整張不能扣。").size(12.0).weak());
+                ui.label(RichText::new("只勾不可扣的那幾項。沒勾的不會記，下次照規則判斷。整張發票只要有一項不可扣，還是整張不可扣。").size(12.0).weak());
             }
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -327,7 +327,7 @@ impl App {
             ui.label(RichText::new(format!("{} 這個檔有 {} 張以前手動移過，要把它們的品名記起來嗎？", ic::BRAIN, moves.len())).strong());
             let mut sub = format!("{} 張可以直接記住", clear.len());
             if several > 0 {
-                sub.push_str(&format!("；{several} 張是多個品項移到不能扣，要逐張勾是哪幾項（打開發票按「記住品名」）"));
+                sub.push_str(&format!("；{several} 張是多個品項移到不可扣，要逐張勾是哪幾項（打開發票按「記住品名」）"));
             }
             ui.label(RichText::new(sub).size(12.0).weak());
             ui.horizontal(|ui| {
@@ -356,7 +356,7 @@ impl App {
                         }
                     }
                 }
-                // a name moved both ways: the 不能扣 answer wins, it is the safer one
+                // a name moved both ways: the 不可扣 answer wins, it is the safer one
                 let no: Vec<String> = by_cat.remove(&Cat::No).unwrap_or_default();
                 let no_keys: Vec<String> = no.iter().map(|n| memory::key_of(n)).collect();
                 let yes: Vec<String> = by_cat.remove(&Cat::Yes).unwrap_or_default().into_iter().filter(|n| !no_keys.contains(&memory::key_of(n))).collect();
@@ -376,7 +376,7 @@ impl App {
         let n_client = self.memory.count_for(&client);
         let title = if client.is_empty() { "記住的品名（先填主體統編）".to_string() } else { format!("記住的品名：{client} 共 {n_client} 個") };
         egui::CollapsingHeader::new(RichText::new(format!("{} {title}", ic::BRAIN)).strong()).id_salt("learned").default_open(true).show(ui, |ui| {
-            ui.label(RichText::new("在進項判斷把發票移到可扣或不能扣時記下的品名，只用在這家客戶。判斷時先看這裡，再看下面的規則。日期、時間和長數字不算在名稱裡。").size(12.0).weak());
+            ui.label(RichText::new("在進項判斷把發票移到可扣或不可扣時記下的品名，只用在這家客戶。判斷時先看這裡，再看下面的規則。日期、時間和長數字不算在名稱裡。").size(12.0).weak());
             if client.is_empty() {
                 return;
             }
@@ -391,7 +391,7 @@ impl App {
             let mut undo = false;
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.ui_learn.search).desired_width(200.0).hint_text(format!("{} 搜尋品名", ic::MAGNIFYING_GLASS)));
-                for (lab, v) in [("全部", None), ("可扣", Some(Cat::Yes)), ("不能扣", Some(Cat::No))] {
+                for (lab, v) in [("全部", None), ("可扣", Some(Cat::Yes)), ("不可扣", Some(Cat::No))] {
                     if ui.selectable_label(self.ui_learn.only == v, lab).clicked() {
                         self.ui_learn.only = v;
                     }
@@ -420,6 +420,7 @@ impl App {
                 ui.label(RichText::new(if n_client == 0 { "還沒有記住的品名。在進項判斷移動發票時就會記下來。" } else { "沒有符合的品名" }).weak());
             } else {
                 let now = Instant::now();
+                let motion = style::motion_on(ui);
                 let row_h = 26.0;
                 TableBuilder::new(ui)
                     .id_salt("learned_table")
@@ -443,7 +444,7 @@ impl App {
                             let i = rows[row.index()];
                             let e = &self.memory.list[i];
                             // a name just remembered fades in from the accent colour
-                            let glow = self.ui_learn.flash.get(&e.key).map(|t| 1.0 - (now.duration_since(*t).as_secs_f32() / 1.6)).filter(|a| *a > 0.0);
+                            let glow = if motion { self.ui_learn.flash.get(&e.key).map(|t| 1.0 - (now.duration_since(*t).as_secs_f32() / 1.6)).filter(|a| *a > 0.0) } else { None };
                             row.col(|ui| {
                                 if let Some(a) = glow {
                                     ui.painter().rect_filled(ui.max_rect(), 4.0, style::accent(dark).gamma_multiply(0.25 * a));

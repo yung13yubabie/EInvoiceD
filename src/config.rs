@@ -46,9 +46,12 @@ pub struct Config {
     pub zoom: f32,
     pub renderer: Option<String>,
     pub dark: bool,
-    pub split_export: bool,
+    /// besides the three files (可扣 / 不可扣 / 人工判斷), also write one combined file
+    pub also_combined: bool,
+    /// fewer animations (fades, the glow on a new row)
+    pub reduce_motion: bool,
     pub font_path: Option<PathBuf>,
-    /// remember item names when an invoice is moved to 可扣 / 不能扣
+    /// remember item names when an invoice is moved to 可扣 / 不可扣
     #[serde(default = "yes")]
     pub learn: bool,
 }
@@ -59,7 +62,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { subject: String::new(), last_dir: None, window_size: None, window_maximized: false, zoom: 1.0, renderer: None, dark: false, split_export: false, font_path: None, learn: true }
+        Config { subject: String::new(), last_dir: None, window_size: None, window_maximized: false, zoom: 1.0, renderer: None, dark: false, also_combined: false, reduce_motion: false, font_path: None, learn: true }
     }
 }
 

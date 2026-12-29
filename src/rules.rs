@@ -22,7 +22,7 @@ fn many(kws: &str, reason: &str, account: &str) -> Vec<Rule> {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Rules {
-    /// 品名有這些字：不能扣（先比對，趨近不能扣的優先）
+    /// 品名有這些字：不可扣（先比對，趨近不可扣的優先）
     pub item_no: Vec<Rule>,
     /// 品名有這些字：人工判斷
     pub item_manual: Vec<Rule>,
@@ -30,7 +30,7 @@ pub struct Rules {
     pub item_yes: Vec<Rule>,
     /// 品名太模糊的字（只用來寫原因，接著去查賣方行業）
     pub vague: Vec<String>,
-    /// 賣方行業名稱或賣方名稱有這些字：不能扣
+    /// 賣方行業名稱或賣方名稱有這些字：不可扣
     pub seller_no: Vec<Rule>,
     /// 賣方行業名稱或賣方名稱有這些字：人工判斷
     pub seller_manual: Vec<Rule>,
@@ -40,7 +40,7 @@ pub struct Rules {
     pub cost: Vec<String>,
     /// 單一品項金額（未稅）達這個數字，標成可能是固定資產
     pub asset_threshold: i64,
-    /// 平台上買受人註記「得抵扣」但規則判斷不能扣時，改成人工判斷（false 就照規則判不能扣）
+    /// 平台上買受人註記「得抵扣」但規則判斷不可扣時，改成人工判斷（false 就照規則判不可扣）
     pub mark_conflict_to_manual: bool,
 }
 
@@ -63,8 +63,8 @@ impl Default for Rules {
         ));
         item_no.extend(many("化妝品 保養品 香水 面膜 服飾 衣服 外套 上衣 長袖 短袖 襯衫 T恤 褲 裙 洋裝 帽子 毛帽 鴨舌帽 襪 鞋 包包 珠寶 精品 玩具", "非供本業使用的個人物品（營業稅法第19條）", "其他費用"));
         let mut item_manual = Vec::new();
-        item_manual.extend(many("柴油", "柴油：貨車可扣，自用乘人小汽車不能扣", "運費"));
-        item_manual.extend(many("住宿 房費 機票 高鐵 車票", "出差可扣，旅遊不能扣", "旅費"));
+        item_manual.extend(many("柴油", "柴油：貨車可扣，自用乘人小汽車不可扣", "運費"));
+        item_manual.extend(many("住宿 房費 機票 高鐵 車票", "出差可扣，旅遊不可扣", "旅費"));
         item_manual.extend(many("手機 冰箱 電視 洗衣機 烘衣機 吸塵器 免治 馬桶 床墊 沙發 家具", "要看是公司用還是個人用", "雜項購置"));
         item_manual.extend(many("儲值 點數 購物金 會員費 年費", "儲值或點數，要看實際用途", "其他費用"));
         let mut item_yes = Vec::new();
@@ -88,15 +88,15 @@ impl Default for Rules {
         let mut seller_no = Vec::new();
         seller_no.extend(many(
             "餐館 餐廳 小吃 飲料 咖啡 便當 早餐 速食 烘焙 麵包 糕餅 食品 茶 冰 飲酒 酒吧 酒館 夜店",
-            "賣方是餐飲食品業，趨近不能扣",
+            "賣方是餐飲食品業，趨近不可扣",
             "伙食費",
         ));
-        seller_no.extend(many("美容 美髮 美甲 按摩 三溫暖 健身 遊樂 旅行 電影 遊戲 視聽歌唱 KTV", "賣方是休閒娛樂業，趨近不能扣", "職工福利"));
+        seller_no.extend(many("美容 美髮 美甲 按摩 三溫暖 健身 遊樂 旅行 電影 遊戲 視聽歌唱 KTV", "賣方是休閒娛樂業，趨近不可扣", "職工福利"));
         seller_no.extend(many("加油 停車 洗車 汽車美容 嘟嘟房", "賣方是加油或停車業，可能是自用乘人小汽車費用", "交通費"));
         seller_no.extend(many("花卉 花店 珠寶 銀樓 服飾 化妝品 菸酒 禮品", "賣方行業趨近交際或個人用品", "交際費"));
         let mut seller_manual = Vec::new();
         seller_manual.extend(many("百貨 購物中心 量販 超級市場 超市 便利商店 零售 雜貨", "賣方什麼都賣，要看實際品項", "雜項購置"));
-        seller_manual.extend(many("旅館 飯店 旅宿 民宿 住宿", "住宿：出差可扣，旅遊不能扣", "旅費"));
+        seller_manual.extend(many("旅館 飯店 旅宿 民宿 住宿", "住宿：出差可扣，旅遊不可扣", "旅費"));
         seller_manual.extend(many("家電 電器 通訊器材 藥局 藥品 家具 居家", "要看是公司用還是個人用", "雜項購置"));
         let mut seller_yes = Vec::new();
         seller_yes.extend(many("文具 書局 影印 印刷 辦公", "", "文具用品"));

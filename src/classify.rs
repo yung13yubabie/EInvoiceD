@@ -1,5 +1,5 @@
-//! 進項判斷：可扣 / 不能扣 / 人工判斷，加成本或費用。
-//! 一張發票只要有一個品項不能扣，整張不能扣。
+//! 進項判斷：可扣 / 不可扣 / 人工判斷，加成本或費用。
+//! 一張發票只要有一個品項不可扣，整張不可扣。
 
 use crate::bizdb::BizDb;
 use crate::model::*;
@@ -18,7 +18,7 @@ impl Cat {
     pub fn label(self) -> &'static str {
         match self {
             Cat::Yes => "可扣",
-            Cat::No => "不能扣",
+            Cat::No => "不可扣",
             Cat::Manual => "人工判斷",
         }
     }
@@ -60,6 +60,8 @@ pub struct Judge {
     pub nature: Nature,
     pub account: String,
     pub lines: Vec<LineJudge>,
+    /// the items that decided the invoice (the 不可扣 ones, else the 人工 ones), in order
+    pub deciding: Vec<usize>,
 }
 
 const SERVICE: [&str; 12] = ["勞務費", "租金支出", "修繕費", "水電瓦斯費", "郵電費", "廣告費", "運費", "書報雜誌", "旅費", "交通費", "伙食費", "交際費"];
@@ -105,7 +107,7 @@ fn seller_view(v: &Invoice, db: Option<&BizDb>, r: &Rules) -> (Option<Cat>, Stri
     if let Some((k, cat, why, acct)) = pick {
         let label = if *k < n_ind { format!("行業 {}", texts[*k].1) } else { texts[*k].1.clone() };
         let why = if why.is_empty() { format!("{label}看起來是營業用") } else { format!("{label}：{why}") };
-        // 不能扣 from any trade wins, then 人工, then 可扣 (leaning 不能扣 goes to 不能扣)
+        // 不可扣 from any trade wins, then 人工, then 可扣 (leaning 不可扣 goes to 不可扣)
         return (Some(*cat), format!("{why}{}", all_trades()), acct.clone(), false);
     }
     let why = if db.is_none_or(|d| d.is_empty()) {
@@ -113,7 +115,7 @@ fn seller_view(v: &Invoice, db: Option<&BizDb>, r: &Rules) -> (Option<Cat>, Stri
     } else if entry.is_none() {
         format!("統編資料庫查不到賣方 {}", v.seller_id)
     } else {
-        format!("賣方行業看不出能不能扣{}", all_trades())
+        format!("賣方行業看不出能不可扣{}", all_trades())
     };
     (None, why, String::new(), false)
 }
@@ -134,7 +136,7 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
 
 /// Same as `judge`, with the item names he has had remembered deciding those items first.
 pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem: Option<&Memory>) -> Judge {
-    let mut j = Judge { included: true, cat: Cat::Manual, reason: String::new(), nature: Nature::Expense, account: String::new(), lines: Vec::new() };
+    let mut j = Judge { included: true, cat: Cat::Manual, reason: String::new(), nature: Nature::Expense, account: String::new(), lines: Vec::new(), deciding: Vec::new() };
     if v.status != crate::sales::OK_STATUS {
         j.included = false;
         j.reason = format!("狀態「{}」，不計入", v.status);
@@ -228,17 +230,24 @@ pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem
         j.account = seller.2.clone();
     } else if let Some((i, l)) = judged.iter().find(|(_, l)| l.cat == Some(Cat::No)) {
         cat = Cat::No;
-        let n = judged.iter().filter(|(_, l)| l.cat == Some(Cat::No)).count();
-        let extra = if n > 1 { format!("（共 {n} 項不能扣）") } else { String::new() };
-        j.reason = format!("第 {} 項「{}」{}{extra}，整張不能扣", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
+        j.deciding = judged.iter().filter(|(_, l)| l.cat == Some(Cat::No)).map(|(k, _)| *k).collect();
+        let lead = scanned(v, &judged, &j.deciding, "不可扣");
+        j.reason = format!("{lead}第 {} 項「{}」{}，整張不可扣", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
         j.account = l.account.clone();
     } else if let Some((i, l)) = judged.iter().find(|(_, l)| l.cat == Some(Cat::Manual)) {
         cat = Cat::Manual;
-        j.reason = format!("第 {} 項「{}」{}", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
+        j.deciding = judged.iter().filter(|(_, l)| l.cat == Some(Cat::Manual)).map(|(k, _)| *k).collect();
+        let lead = scanned(v, &judged, &j.deciding, "要人工判斷");
+        j.reason = format!("{lead}第 {} 項「{}」{}", i + 1, short_name(&v.lines[*i].name), strip_name(&l.reason));
         j.account = l.account.clone();
     } else {
         cat = Cat::Yes;
-        j.reason = if judged.len() == 1 { judged[0].1.reason.clone() } else { format!("{} 個品項都判斷可扣", judged.len()) };
+        j.reason = if judged.len() == 1 && v.lines.len() == 1 {
+            judged[0].1.reason.clone()
+        } else {
+            let one = if judged.len() == 1 { format!("：{}", judged[0].1.reason) } else { String::new() };
+            format!("看過 {} 項，都可扣{}{one}", judged.len(), skipped_note(v, &judged))
+        };
     }
     // the platform's 買受人註記 (the buyer's own choice on the platform)
     let mark = v.buyer_mark.trim();
@@ -282,6 +291,23 @@ pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem
         j.account = "固定資產（待確認）".into();
     }
     j
+}
+
+/// 「看過 25 項：2 項不可扣（第 3、7 項）。」 for invoices with more than one item, so the
+/// 備註 shows every item was checked and which ones decided it.
+fn scanned(v: &Invoice, judged: &[(usize, &LineJudge)], deciding: &[usize], what: &str) -> String {
+    if v.lines.len() <= 1 {
+        return String::new();
+    }
+    let which: Vec<String> = deciding.iter().take(8).map(|k| (k + 1).to_string()).collect();
+    let more = if deciding.len() > 8 { "…" } else { "" };
+    format!("看過 {} 項：{} 項{what}（第 {}{more} 項）{}。", judged.len(), deciding.len(), which.join("、"), skipped_note(v, judged))
+}
+
+/// Discount and zero lines aren't judged; say how many, so the counts add up.
+fn skipped_note(v: &Invoice, judged: &[(usize, &LineJudge)]) -> String {
+    let skipped = v.lines.len() - judged.len();
+    if skipped > 0 { format!("，另有 {skipped} 項折扣或 0 元不判斷") } else { String::new() }
 }
 
 /// Long product titles are cut for reasons and messages.
@@ -341,7 +367,7 @@ mod tests {
         // vague item at a department store -> manual
         let j = judge(&inv("某某百貨股份有限公司", &[("該樓活動", 3555.0)]), "04595257", None, &r);
         assert_eq!(j.cat, Cat::Manual, "{}", j.reason);
-        // vague item at a restaurant -> leans to 不能扣
+        // vague item at a restaurant -> leans to 不可扣
         let j = judge(&inv("某某餐廳", &[("商品", 800.0)]), "04595257", None, &r);
         assert_eq!(j.cat, Cat::No);
         // not the subject's -> filtered out
@@ -363,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn every_item_is_checked() {
+        let r = Rules::default();
+        // the 不可扣 items are the 3rd and 5th: the reason names both, and the count adds up
+        let v = inv("範例商行", &[("影印紙", 500.0), ("碳粉匣", 900.0), ("中秋禮盒", 800.0), ("折扣", -50.0), ("紅酒", 3000.0)]);
+        let j = judge(&v, "04595257", None, &r);
+        assert_eq!(j.cat, Cat::No, "{} {:?}", j.reason, j.lines.iter().map(|l| (l.cat, l.reason.clone())).collect::<Vec<_>>());
+        assert_eq!(j.deciding, vec![2, 4]);
+        assert!(j.reason.starts_with("看過 4 項：2 項不可扣（第 3、5 項），另有 1 項折扣或 0 元不判斷。第 3 項"), "{}", j.reason);
+        // all 可扣: says how many were looked at
+        let k = judge(&inv("範例商行", &[("影印紙", 500.0), ("碳粉匣", 900.0)]), "04595257", None, &r);
+        assert_eq!(k.cat, Cat::Yes);
+        assert!(k.deciding.is_empty() && k.reason.starts_with("看過 2 項，都可扣"), "{}", k.reason);
+        // one item: the reason stays as it was
+        let o = judge(&inv("範例商行", &[("影印紙", 500.0)]), "04595257", None, &r);
+        assert!(!o.reason.contains("看過"), "{}", o.reason);
+    }
+
+    #[test]
     fn remembered_items() {
         let r = Rules::default();
         let mut m = Memory::default();
@@ -379,18 +423,18 @@ mod tests {
         // a third client has nothing remembered: same as no memory at all
         v.buyer_id = "99990002".into();
         assert_eq!(judge_with(&v, "99990002", None, &r, Some(&m)).reason, judge(&v, "99990002", None, &r).reason);
-        // one 不能扣 item still spoils the invoice, even when the rest is remembered as 可扣
+        // one 不可扣 item still spoils the invoice, even when the rest is remembered as 可扣
         m.remember("影印紙", Cat::Yes, "10458575", "調整");
         let mut w = inv("範例商行", &[("影印紙", 500.0), ("咖啡豆 1kg", 800.0)]);
         w.buyer_id = "10458575".into();
         let c = judge_with(&w, "10458575", None, &r, Some(&m));
         assert_eq!(c.cat, Cat::No);
-        assert!(c.reason.contains("第 2 項") && c.reason.contains("整張不能扣"), "{}", c.reason);
-        // a remembered 可扣 item beats a built-in 不能扣 keyword
+        assert!(c.reason.contains("第 2 項") && c.reason.contains("整張不可扣"), "{}", c.reason);
+        // a remembered 可扣 item beats a built-in 不可扣 keyword
         m.remember("員工聚餐便當", Cat::Yes, "04595257", "調整");
         let d = judge_with(&inv("某某餐廳", &[("員工聚餐便當", 800.0)]), "04595257", None, &r, Some(&m));
         assert_eq!(d.cat, Cat::Yes);
-        // the platform's 得抵扣 mark doesn't soften a remembered 不能扣
+        // the platform's 得抵扣 mark doesn't soften a remembered 不可扣
         let mut e = inv("範例咖啡行", &[("咖啡豆 1kg", 800.0)]);
         e.buyer_id = "10458575".into();
         e.buyer_mark = "得抵扣之進貨及費用".into();

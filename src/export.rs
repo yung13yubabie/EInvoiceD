@@ -4,7 +4,7 @@ use crate::classify::{Cat, Judge, Nature};
 use crate::model::*;
 use crate::sales::{SalesReport, Totals};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook, Worksheet, XlsxError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const NUMERIC: [&str; 9] = ["銷售額合計", "應稅銷售額", "零稅銷售額", "免稅銷售額", "營業稅", "總計", "數量", "單價", "金額"];
 
@@ -116,6 +116,90 @@ fn sheet_name<'a>(s: &'a Sheet, fallback: &'a str) -> &'a str {
 }
 
 /// Export file name: the source file's own name with a note after it.
+/// Where a file is written before it replaces the real one, in the same folder.
+pub fn temp_path(target: &Path) -> PathBuf {
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    target.with_file_name(format!("{name}.寫入中"))
+}
+
+fn old_path(target: &Path) -> PathBuf {
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    target.with_file_name(format!("{name}.舊檔"))
+}
+
+/// Removes the temporary files of a batch that will not be used.
+pub fn drop_temps(pairs: &[(PathBuf, PathBuf)]) {
+    for (tmp, _) in pairs {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+/// Writes a batch of files: each to its temporary name first, then all are put in place
+/// together. A failed write (full disk, no permission) removes the temporary files and changes
+/// nothing; the error names the file.
+pub fn write_all(targets: &[PathBuf], app: &str, mut write: impl FnMut(usize, &Path) -> Result<(), String>) -> Result<(), String> {
+    let pairs: Vec<(PathBuf, PathBuf)> = targets.iter().map(|t| (temp_path(t), t.clone())).collect();
+    for (k, (tmp, t)) in pairs.iter().enumerate() {
+        if let Err(e) = write(k, tmp) {
+            drop_temps(&pairs);
+            let name = t.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Err(format!("「{name}」寫不出來：{e}（這次沒有改動任何檔案）"));
+        }
+    }
+    swap_in(&pairs, app)
+}
+
+/// Puts every finished temporary file in place, all or none. If one target can't be replaced
+/// (most often because it is open in Excel or Word), the files already replaced get their old
+/// copies back, the temporary files are removed, and the error names that file.
+pub fn swap_in(pairs: &[(PathBuf, PathBuf)], app: &str) -> Result<(), String> {
+    swap_in_with(pairs, app, |a, b| std::fs::rename(a, b))
+}
+
+fn swap_in_with(pairs: &[(PathBuf, PathBuf)], app: &str, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+    let undo = |done: &[(&Path, Option<PathBuf>)]| {
+        for (t, old) in done.iter().rev() {
+            let _ = std::fs::remove_file(t);
+            if let Some(o) = old {
+                let _ = rename(o, t);
+            }
+        }
+    };
+    for (tmp, target) in pairs {
+        let fail = |target: &Path| {
+            let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            format!("「{name}」存不進去，可能正開在 {app} 裡。請先在 {app} 關掉它再匯出一次（這次沒有改動任何檔案）")
+        };
+        let old = if target.exists() {
+            let o = old_path(target);
+            if rename(target, &o).is_err() {
+                undo(&done);
+                drop_temps(pairs);
+                return Err(fail(target));
+            }
+            Some(o)
+        } else {
+            None
+        };
+        if rename(tmp, target).is_err() {
+            if let Some(o) = &old {
+                let _ = rename(o, target);
+            }
+            undo(&done);
+            drop_temps(pairs);
+            return Err(fail(target));
+        }
+        done.push((target.as_path(), old));
+    }
+    for (_, old) in done {
+        if let Some(o) = old {
+            let _ = std::fs::remove_file(o);
+        }
+    }
+    Ok(())
+}
+
 pub fn file_name(ds: &Dataset, note: &str) -> String {
     format!("{}_{note}.xlsx", ds.stem)
 }
@@ -272,7 +356,7 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
             None => format!("進項判斷　主體 {subject}　來源 {}", ds.file_name),
         };
         ws.write_string_with_format(0, 0, &title, &f.bold).map_err(e)?;
-        ws.write_string(1, 0, "一張發票只要有一個品項不能扣，整張不能扣；品名模糊時查賣方的營業項目，趨近不能扣的歸不能扣。").map_err(e)?;
+        ws.write_string(1, 0, "一張發票只要有一個品項不可扣，整張不可扣；品名模糊時查賣方的營業項目，趨近不可扣的歸不可扣。").map_err(e)?;
         for (c, h) in ["分類", "張數", "銷售額", "稅額", "總計"].iter().enumerate() {
             ws.write_string_with_format(3, c as u16, *h, &f.head).map_err(e)?;
         }
@@ -324,4 +408,73 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
         }
     }
     wb.save(path).map_err(|e| format!("存檔失敗：{e}"))
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    fn setup(tag: &str) -> (PathBuf, Vec<(PathBuf, PathBuf)>) {
+        let dir = std::env::temp_dir().join(format!("eid-swap-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pairs = Vec::new();
+        for n in ["a_可扣.xlsx", "a_不可扣.xlsx", "a_人工判斷.xlsx"] {
+            let t = dir.join(n);
+            std::fs::write(&t, "old").unwrap();
+            let tmp = temp_path(&t);
+            std::fs::write(&tmp, "new").unwrap();
+            pairs.push((tmp, t));
+        }
+        (dir, pairs)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn all_replaced() {
+        let (dir, pairs) = setup("ok");
+        swap_in(&pairs, "Excel").unwrap();
+        for (_, t) in &pairs {
+            assert_eq!(std::fs::read_to_string(t).unwrap(), "new");
+        }
+        assert_eq!(names(&dir).len(), 3, "{:?}", names(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_locked_puts_all_back() {
+        // the second file can't be moved, as when Excel holds it open
+        for locked_step in [0usize, 1] {
+            let (dir, pairs) = setup(&format!("lock{locked_step}"));
+            let blocked = pairs[1].1.clone();
+            let r = swap_in_with(&pairs, "Excel", |a, b| {
+                let hit = if locked_step == 0 { a == blocked.as_path() } else { b == blocked.as_path() && a != old_path(&blocked).as_path() };
+                if hit { Err(std::io::Error::other("locked")) } else { std::fs::rename(a, b) }
+            });
+            let e = r.unwrap_err();
+            assert!(e.contains("a_不可扣.xlsx") && e.contains("請先在 Excel 關掉它再匯出一次"), "{e}");
+            for (_, t) in &pairs {
+                assert_eq!(std::fs::read_to_string(t).unwrap(), "old", "{}", t.display());
+            }
+            assert_eq!(names(&dir).len(), 3, "leftovers {:?}", names(&dir));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_files_with_nothing_there() {
+        let dir = std::env::temp_dir().join(format!("eid-swap-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("甲、乙_可扣.xlsx");
+        std::fs::write(temp_path(&t), "new").unwrap();
+        swap_in(&[(temp_path(&t), t.clone())], "Excel").unwrap();
+        assert_eq!(names(&dir), vec!["甲、乙_可扣.xlsx".to_string()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

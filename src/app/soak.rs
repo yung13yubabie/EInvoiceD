@@ -96,10 +96,7 @@ impl App {
                 }
                 20 if s.actions % 60 == 0 => {
                     let out = s.out.clone();
-                    for t in [Tab::Sales, Tab::Purchase] {
-                        self.tab = t;
-                        let _ = self.export_to(&out, false);
-                    }
+                    let _ = self.export_to(&out, false);
                 }
                 21 if s.actions % 200 == 0 => {
                     self.cfg.dark = !self.cfg.dark;

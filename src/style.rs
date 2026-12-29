@@ -15,11 +15,11 @@ pub fn accent(dark: bool) -> Color32 {
 
 pub fn cat_color(c: Cat, dark: bool) -> Color32 {
     match (c, dark) {
-        (Cat::Yes, false) => Color32::from_rgb(0x1F, 0x8A, 0x4C),
+        (Cat::Yes, false) => Color32::from_rgb(0x17, 0x73, 0x3F),
         (Cat::Yes, true) => Color32::from_rgb(0x6F, 0xD3, 0x94),
         (Cat::No, false) => Color32::from_rgb(0xC0, 0x3A, 0x2B),
         (Cat::No, true) => Color32::from_rgb(0xFF, 0x8A, 0x7A),
-        (Cat::Manual, false) => Color32::from_rgb(0xB8, 0x6E, 0x00),
+        (Cat::Manual, false) => Color32::from_rgb(0x9A, 0x5B, 0x00),
         (Cat::Manual, true) => Color32::from_rgb(0xF5, 0xB9, 0x4F),
     }
 }
@@ -30,6 +30,17 @@ pub fn cat_icon(c: Cat) -> &'static str {
         Cat::No => ic::PROHIBIT,
         Cat::Manual => ic::QUESTION,
     }
+}
+
+/// Short transitions, or none when he asks for fewer animations.
+pub fn set_motion(ctx: &egui::Context, on: bool) {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |s| s.animation_time = if on { 0.14 } else { 0.0 });
+    }
+}
+
+pub fn motion_on(ui: &Ui) -> bool {
+    ui.style().animation_time > 0.0
 }
 
 pub fn is_dark(ui: &Ui) -> bool {
@@ -57,18 +68,30 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
                 v.extreme_bg_color = rgb(0x15, 0x17, 0x1A);
                 v.faint_bg_color = rgb(0x22, 0x26, 0x2B);
                 v.window_stroke = Stroke::new(1.0, rgb(0x33, 0x38, 0x3F));
+                // text at 4.5:1 or better on every background, weak text included (egui's default weak is about 2.5:1)
+                v.widgets.noninteractive.fg_stroke.color = rgb(0xDD, 0xE1, 0xE6);
+                v.widgets.inactive.fg_stroke.color = rgb(0xDD, 0xE1, 0xE6);
+                v.weak_text_color = Some(rgb(0xA4, 0xAC, 0xB5));
+                v.warn_fg_color = rgb(0xF5, 0xB9, 0x4F);
+                v.error_fg_color = rgb(0xFF, 0x8A, 0x7A);
             } else {
                 v.panel_fill = rgb(0xF6, 0xF7, 0xF5);
                 v.window_fill = rgb(0xFF, 0xFF, 0xFF);
                 v.extreme_bg_color = rgb(0xFF, 0xFF, 0xFF);
                 v.faint_bg_color = rgb(0xEE, 0xF1, 0xEF);
                 v.window_stroke = Stroke::new(1.0, rgb(0xDC, 0xE0, 0xDD));
+                v.widgets.noninteractive.fg_stroke.color = rgb(0x24, 0x29, 0x2F);
+                v.widgets.inactive.fg_stroke.color = rgb(0x24, 0x29, 0x2F);
+                v.weak_text_color = Some(rgb(0x5B, 0x63, 0x6B));
+                v.warn_fg_color = rgb(0x9A, 0x5B, 0x00);
+                v.error_fg_color = rgb(0xB3, 0x26, 0x1E);
             }
             v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 34 }) };
             v.popup_shadow = egui::Shadow { offset: [0, 5], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 28 }) };
             v.hyperlink_color = acc;
             v.selection.bg_fill = acc.gamma_multiply(if dark { 0.30 } else { 0.20 });
-            v.selection.stroke = Stroke::new(1.0, acc);
+            // text on a selected row uses this colour: a deeper teal, so it reads at 4.5:1 or better on the selected fill
+            v.selection.stroke = Stroke::new(1.0, if dark { rgb(0xA6, 0xEC, 0xE6) } else { rgb(0x0A, 0x5A, 0x61) });
             v.text_cursor.stroke = Stroke::new(2.0, acc);
             v.window_corner_radius = CornerRadius::same(10);
             v.menu_corner_radius = CornerRadius::same(8);
@@ -76,7 +99,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
                 w.corner_radius = CornerRadius::same(6);
             }
             v.widgets.inactive.bg_stroke = Stroke::NONE;
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, acc.gamma_multiply(0.5));
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, acc); // also the keyboard focus ring, so it must be easy to see
             v.widgets.active.bg_stroke = Stroke::new(1.0, acc);
             v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, if dark { rgb(0x2E, 0x33, 0x39) } else { rgb(0xE1, 0xE5, 0xE2) });
         });
@@ -127,9 +150,14 @@ pub fn tile(ui: &mut Ui, width: f32, caption: &str, value: &str, sub: &str, colo
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let cap = RichText::new(caption).size(13.0).color(color.unwrap_or(v.weak_text_color()));
                 ui.label(cap);
-                ui.label(RichText::new(value).size(22.0).strong().color(color.unwrap_or(v.strong_text_color())));
+                // a very large figure shrinks to stay inside its tile
+                let mut size = 22.0;
+                while size > 13.0 && value.chars().count() as f32 * size * 0.58 > width - 28.0 {
+                    size -= 1.0;
+                }
+                ui.label(RichText::new(value).size(size).strong().color(color.unwrap_or(v.strong_text_color())));
                 if !sub.is_empty() {
-                    ui.label(RichText::new(sub).size(12.0).weak());
+                    ui.add(egui::Label::new(RichText::new(sub).size(12.0).weak()).truncate()).on_hover_text(sub);
                 }
             });
         })

@@ -298,9 +298,9 @@ pub fn write_covers(path: &Path, entries: &[CoverEntry], clients: &Clients) -> R
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
     let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
-    let tmp = path.with_extension("docx.tmp");
-    {
-        let f = std::fs::File::create(&tmp).map_err(|e| format!("存檔失敗：{e}"))?;
+    let tmp = crate::export::temp_path(path);
+    let write = || -> Result<(), String> {
+        let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
         let mut z = zip::ZipWriter::new(f);
         let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in [("[Content_Types].xml", types), ("_rels/.rels", rels), ("word/_rels/document.xml.rels", doc_rels), ("word/styles.xml", styles), ("word/document.xml", doc.as_str())] {
@@ -308,8 +308,16 @@ pub fn write_covers(path: &Path, entries: &[CoverEntry], clients: &Clients) -> R
             z.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
         }
         z.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let pairs = [(tmp.clone(), path.to_path_buf())];
+    if let Err(e) = write() {
+        // a half-written file (full disk, no permission) never stays behind
+        crate::export::drop_temps(&pairs);
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return Err(format!("「{name}」寫不出來：{e}（這次沒有改動任何檔案）"));
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("存檔失敗（檔案可能在 Word 裡開著）：{e}"))?;
+    crate::export::swap_in(&pairs, "Word")?;
     Ok(warns)
 }
 

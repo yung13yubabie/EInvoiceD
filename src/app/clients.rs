@@ -13,10 +13,18 @@ pub struct ClientsUi {
 
 #[derive(Default)]
 pub struct CoversUi {
-    confirm_manual: bool,
-    confirm_delete: Option<usize>,
-    all_year: String,
-    all_months: String,
+    pub(super) confirm_manual: bool,
+    pub(super) confirm_delete: Option<usize>,
+    pub(super) all_year: String,
+    pub(super) all_months: String,
+    /// the client picked in the list; its page shows in the preview
+    pub(super) sel: usize,
+    /// row being dragged in the list
+    pub(super) drag: Option<usize>,
+    /// asked before export: some clients have no #代號
+    pub(super) missing_ask: bool,
+    /// scroll the paper to the picked client on the next frame
+    pub(super) scroll_paper: bool,
 }
 
 
@@ -232,232 +240,6 @@ impl App {
                 }
             }
             Err(e) => self.warn(e),
-        }
-    }
-
-    pub(super) fn covers_tab(&mut self, ui: &mut Ui) {
-        self.header(ui, ic::FILE_TEXT, "封面清單");
-        let warn = ui.visuals().warn_fg_color;
-        // the client that is loaded now
-        match self.current_cover() {
-            None => {
-                ui.label(RichText::new("匯入一家的發票檔（進銷項可以放在同一個檔）後，這裡會算出封面要的數字，按「加入封面」放進清單。").weak());
-            }
-            Some(e) => {
-                let client = self.clients.get(&e.id).cloned();
-                egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let who = match &client {
-                            Some(c) if !c.short.is_empty() => format!("{} {}{}", c.short, if c.code.is_empty() { String::new() } else { format!("#{}　", c.code) }, e.id),
-                            _ => e.id.clone(),
-                        };
-                        ui.label(RichText::new(format!("目前這家：{who}　{}", period_label(e.period))).size(16.0).strong());
-                        if client.is_none() {
-                            ui.label(RichText::new(format!("{} 還沒在客戶設定", ic::WARNING)).color(warn));
-                            if ui.small_button("去設定").clicked() {
-                                self.note_client_from_data();
-                                self.tab = Tab::Clients;
-                            }
-                        }
-                    });
-                    egui::Grid::new("cover_now").num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
-                        if e.has_sales {
-                            ui.label(RichText::new("銷項").weak());
-                            ui.label(format!("未稅 {}", fmt_money(e.sales.untaxed)));
-                            ui.label(format!("稅額 {}", fmt_money(e.sales.tax)));
-                            ui.label(format!("含稅 {}", fmt_money(e.sales.total)));
-                            ui.end_row();
-                            ui.label(RichText::new("使用").weak());
-                            ui.label(e.used.iter().map(|r| r.text()).collect::<Vec<_>>().join("、"));
-                            ui.label(RichText::new("空白起").weak());
-                            ui.label(e.blank.iter().map(|r| r.text()).collect::<Vec<_>>().join("、"));
-                            ui.end_row();
-                        }
-                        if e.has_purchase {
-                            ui.label(RichText::new("進項可扣").weak());
-                            ui.label(format!("未稅 {}", fmt_money(e.in_yes.untaxed)));
-                            ui.label(format!("稅額 {}", fmt_money(e.in_yes.tax)));
-                            ui.label(format!("{} 張", e.in_yes.count));
-                            ui.end_row();
-                            ui.label(RichText::new("進項不可扣").weak());
-                            ui.label(format!("未稅 {}", fmt_money(e.in_no.untaxed)));
-                            ui.label(format!("稅額 {}", fmt_money(e.in_no.tax)));
-                            ui.label(format!("{} 張", e.in_no.count));
-                            ui.end_row();
-                        }
-                    });
-                    if e.in_manual > 0 {
-                        ui.label(RichText::new(format!("{} 還有 {} 張人工判斷沒分完，這幾張不會算進可扣或不可扣", ic::WARNING, e.in_manual)).color(warn));
-                    }
-                    let exists = self.covers.list.iter().any(|x| x.id == e.id && x.period == e.period);
-                    ui.horizontal(|ui| {
-                        let label = if exists { format!("{} 更新封面", ic::ARROWS_CLOCKWISE) } else { format!("{} 加入封面", ic::PLUS) };
-                        let go = if e.in_manual > 0 && !self.ui_covers.confirm_manual {
-                            if ui.button(label).clicked() {
-                                self.ui_covers.confirm_manual = true;
-                            }
-                            false
-                        } else if e.in_manual > 0 {
-                            ui.button(RichText::new(format!("{} 人工判斷先不算，仍然加入", ic::PLUS)).color(warn)).clicked()
-                        } else {
-                            style::primary(ui, &label).clicked()
-                        };
-                        if self.ui_covers.confirm_manual && e.in_manual > 0 && ui.button("先去分人工判斷").clicked() {
-                            self.ui_covers.confirm_manual = false;
-                            self.pcf.set_only("判斷", [Cat::Manual.label().to_string()]);
-                            self.tab = Tab::Purchase;
-                        }
-                        if go {
-                            self.ui_covers.confirm_manual = false;
-                            let mut e = e.clone();
-                            e.added = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M").to_string();
-                            let replaced = self.covers.upsert(e);
-                            match self.covers.save() {
-                                Ok(()) => self.toast(if replaced { "封面已更新，取代這家同一期的舊資料".to_string() } else { "已加入封面清單，可以上傳下一家".to_string() }),
-                                Err(err) => self.warn(format!("封面清單存不進去：{err}")),
-                            }
-                        }
-                        if exists {
-                            ui.label(RichText::new("清單裡已經有這家同一期，再按會用現在的數字取代").weak());
-                        }
-                    });
-                });
-            }
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("封面清單 {} 家", self.covers.list.len())).size(16.0).strong());
-            if !self.covers.list.is_empty() && style::primary(ui, &format!("{} 匯出 Word（一頁三家）", ic::FILE_DOC)).clicked() {
-                self.export_word();
-            }
-        });
-        if self.covers.list.is_empty() {
-            return;
-        }
-        ui.label(RichText::new("空白迄號、年度、月份期間和這期的備註可以直接改，改完會自動存。順序用 ↑ ↓ 調整，就是 Word 的順序，一頁三家。").size(12.0).weak());
-        let mut apply_all = false;
-        ui.horizontal(|ui| {
-            ui.label("全部套用：");
-            ui.add(egui::TextEdit::singleline(&mut self.ui_covers.all_year).desired_width(44.0).hint_text("115"));
-            ui.label("年");
-            ui.add(egui::TextEdit::singleline(&mut self.ui_covers.all_months).desired_width(56.0).hint_text("9-10"));
-            ui.label("月份");
-            let ok = !self.ui_covers.all_year.trim().is_empty() || !self.ui_covers.all_months.trim().is_empty();
-            if ui.add_enabled(ok, egui::Button::new("套用到每一家")).clicked() {
-                apply_all = true;
-            }
-        });
-        if apply_all {
-            let (y, m) = (self.ui_covers.all_year.trim().to_string(), self.ui_covers.all_months.trim().to_string());
-            for e in &mut self.covers.list {
-                if !y.is_empty() {
-                    e.label_year = y.clone();
-                }
-                if !m.is_empty() {
-                    e.label_months = m.clone();
-                }
-            }
-            if let Err(e) = self.covers.save() {
-                self.warn(format!("封面清單存不進去：{e}"));
-            }
-        }
-        let mut changed = false;
-        let mut action: Option<(usize, i32)> = None; // (row, -1 up / 1 down / 0 delete)
-        let clients = &self.clients;
-        let n = self.covers.list.len();
-        let confirm = self.ui_covers.confirm_delete;
-        let weak = ui.visuals().weak_text_color();
-        egui::ScrollArea::vertical().id_salt("covers_list").show(ui, |ui| {
-            for i in 0..n {
-                let e = &mut self.covers.list[i];
-                let c = clients.get(&e.id);
-                egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let who = match c {
-                            Some(c) if !c.short.is_empty() => format!("{} {}", c.short, if c.code.is_empty() { String::new() } else { format!("#{}", c.code) }),
-                            _ => "（客戶設定沒有這家）".to_string(),
-                        };
-                        ui.label(RichText::new(format!("{}. {who}", i + 1)).strong());
-                        ui.label(RichText::new(e.id.as_str()).color(weak));
-                        let (dy, dm) = crate::docx::period_text(&CoverEntry { label_year: String::new(), label_months: String::new(), ..e.clone() });
-                        let r1 = ui.add(egui::TextEdit::singleline(&mut e.label_year).desired_width(52.0).hint_text(dy));
-                        ui.label("年");
-                        let r2 = ui.add(egui::TextEdit::singleline(&mut e.label_months).desired_width(60.0).hint_text(dm));
-                        ui.label("月份");
-                        if r1.lost_focus() || r2.lost_focus() {
-                            changed = true;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let del = if confirm == Some(i) { RichText::new("確定移除").color(ui.visuals().error_fg_color) } else { RichText::new(ic::TRASH) };
-                            if ui.add(egui::Button::new(del).small()).on_hover_text("從清單移除").clicked() {
-                                action = Some((i, 0));
-                            }
-                            if ui.add_enabled(i + 1 < n, egui::Button::new(ic::ARROW_DOWN).small()).on_hover_text("往後").clicked() {
-                                action = Some((i, 1));
-                            }
-                            if ui.add_enabled(i > 0, egui::Button::new(ic::ARROW_UP).small()).on_hover_text("往前").clicked() {
-                                action = Some((i, -1));
-                            }
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if e.has_sales {
-                            ui.label(format!("銷項 未稅 {}　稅額 {}　含稅 {}", fmt_money(e.sales.untaxed), fmt_money(e.sales.tax), fmt_money(e.sales.total)));
-                        }
-                        if e.has_purchase {
-                            if e.has_sales {
-                                ui.label(RichText::new("｜").color(weak));
-                            }
-                            ui.label(format!("進項可扣 {} / 稅 {}　不可扣 {} / 稅 {}", fmt_money(e.in_yes.untaxed), fmt_money(e.in_yes.tax), fmt_money(e.in_no.untaxed), fmt_money(e.in_no.tax)));
-                            if e.in_manual > 0 {
-                                ui.label(RichText::new(format!("{} 人工 {} 張沒算", ic::WARNING, e.in_manual)).color(warn));
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if !e.used.is_empty() {
-                            ui.label(format!("使用 {}", e.used.iter().map(|r| r.text()).collect::<Vec<_>>().join("、")));
-                        }
-                        for b in e.blank.iter_mut() {
-                            ui.label(format!("空白 {}{}～{}", b.track, b.from, b.track));
-                            let r = ui.add(egui::TextEdit::singleline(&mut b.to).desired_width(84.0).hint_text("迄號 8 碼"));
-                            if r.lost_focus() || (r.changed() && b.to.len() == 8) {
-                                changed = true;
-                            }
-                            let t = b.to.trim();
-                            if !t.is_empty() && (t.len() != 8 || !t.chars().all(|x| x.is_ascii_digit()) || t < b.from.as_str()) {
-                                ui.label(RichText::new("迄號要 8 碼數字，而且不能小於起號").color(warn));
-                            }
-                        }
-                        ui.label("備註");
-                        let r = ui.add(egui::TextEdit::singleline(&mut e.note).desired_width(260.0));
-                        if r.lost_focus() {
-                            changed = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        });
-        if let Some((i, a)) = action {
-            match a {
-                -1 => self.covers.list.swap(i, i - 1),
-                1 => self.covers.list.swap(i, i + 1),
-                _ if self.ui_covers.confirm_delete == Some(i) => {
-                    self.covers.list.remove(i);
-                    self.ui_covers.confirm_delete = None;
-                }
-                _ => self.ui_covers.confirm_delete = Some(i),
-            }
-            if a != 0 || self.ui_covers.confirm_delete.is_none() {
-                changed = true;
-            }
-        }
-        if changed {
-            if let Err(e) = self.covers.save() {
-                self.warn(format!("封面清單存不進去：{e}"));
-            }
         }
     }
 }

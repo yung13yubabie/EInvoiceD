@@ -82,7 +82,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
                 println!("  不計入 {}（作廢 {}）", rep.excluded, rep.voided);
-                export::export_sales(&out.join(export::file_name(&ds, "申報彙總")), &ds, &rep, &subj)?;
+                export::write_all(&[out.join(export::file_name(&ds, "申報彙總"))], "Excel", |_, tmp| export::export_sales(tmp, &ds, &rep, &subj))?;
                 covers.entry(subj.clone()).or_default().0 = Some((ds, rep));
             }
             Kind::Purchase => {
@@ -97,7 +97,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
                 let finals: Vec<export::Final> = judges.iter().map(|j| export::Final { judge: j, cat: j.cat, nature: j.nature, moved: false, note: String::new() }).collect();
-                export::export_purchases(&out.join(export::file_name(&ds, "扣抵判斷")), &ds, &finals, &subj, None)?;
+                // the combined file plus the three the window writes (可扣 / 不可扣 / 人工判斷), all or none
+                let what: Vec<Option<classify::Cat>> = std::iter::once(None).chain(classify::Cat::ALL.into_iter().map(Some)).collect();
+                let targets: Vec<PathBuf> = what.iter().map(|w| out.join(export::file_name(&ds, w.map_or("扣抵判斷", |c| c.label())))).collect();
+                export::write_all(&targets, "Excel", |k, tmp| export::export_purchases(tmp, &ds, &finals, &subj, what[k]))?;
                 let cats = judges.iter().map(|j| j.included.then_some(j.cat)).collect();
                 covers.entry(subj.clone()).or_default().1 = Some((ds, cats));
             }

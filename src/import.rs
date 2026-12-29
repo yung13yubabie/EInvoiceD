@@ -154,9 +154,18 @@ pub fn build(head: Sheet, detail: Sheet, file_name: &str, subject: &str) -> Resu
         warnings.push(format!("明細有 {orphan} 列找不到對應的發票表頭"));
     }
     let kind = guess_kind(file_name, subject, &invoices);
-    let stem = file_name.split('、').next().unwrap_or(file_name);
-    let stem = stem.rsplit_once('.').map(|(a, _)| a).unwrap_or(stem).to_string();
+    let stem = stem_of(file_name);
     Ok(Dataset { kind, file_name: file_name.to_string(), stem, head, detail, invoices, warnings })
+}
+
+/// The export name's base: the file's own name without its last extension. Taken from one real
+/// file name only (never from a joined list), so a 「、」 or extra dots inside the name stay.
+pub fn stem_of(file_name: &str) -> String {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    match base.rsplit_once('.') {
+        Some((a, ext)) if !a.is_empty() && !ext.is_empty() && !ext.contains(' ') => a.to_string(),
+        _ => base.to_string(),
+    }
 }
 
 /// 銷項 when the subject is the seller, 進項 when it is the buyer. Falls back to the file name.
@@ -220,10 +229,26 @@ pub fn merge(a: &Dataset, b: &Dataset, subject: &str) -> Result<Dataset, String>
     let name = if skipped == b.head.rows.len() { a.file_name.clone() } else { format!("{}、{}", a.file_name, b.file_name) };
     let mut ds = build(head, detail, &name, subject)?;
     ds.kind = a.kind;
+    // the exports keep the first file's name; the joined name is only for showing
+    ds.stem = a.stem.clone();
     if skipped > 0 {
         ds.warnings.push(format!("「{}」有 {skipped} 張發票已經匯入過，沒有重複加入", b.file_name));
     }
     Ok(ds)
+}
+
+#[cfg(test)]
+mod stem_tests {
+    use super::stem_of;
+    #[test]
+    fn stems() {
+        assert_eq!(stem_of("甲、乙.xlsx"), "甲、乙");
+        assert_eq!(stem_of("99990004_進項_20261221.xlsx"), "99990004_進項_20261221");
+        assert_eq!(stem_of("a.b.c.xlsx"), "a.b.c");
+        assert_eq!(stem_of("沒有副檔名"), "沒有副檔名");
+        assert_eq!(stem_of(".xlsx"), ".xlsx");
+        assert_eq!(stem_of("尾巴點."), "尾巴點.");
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +356,18 @@ mod split_tests {
         assert_eq!((parts[0].kind, parts[0].invoices.len(), parts[0].detail.rows.len()), (Kind::Sales, 2, 2));
         assert_eq!((parts[1].kind, parts[1].invoices.len(), parts[1].detail.rows.len()), (Kind::Purchase, 1, 1));
         assert!(parts[1].warnings.iter().any(|w| w.contains("1 張")));
+    }
+    #[test]
+    fn merged_files_keep_the_first_name() {
+        let (h1, d1) = sheet(&[("AA00000001", "99990015", "99990004")]);
+        let (h2, d2) = sheet(&[("AA00000002", "99990015", "99990004")]);
+        let a = build(h1, d1, "甲、乙.xlsx", "99990004").unwrap();
+        assert_eq!(a.stem, "甲、乙");
+        let b = build(h2, d2, "丙.v2.xlsx", "99990004").unwrap();
+        assert_eq!(b.stem, "丙.v2");
+        let m = merge(&a, &b, "99990004").unwrap();
+        assert_eq!(m.file_name, "甲、乙.xlsx、丙.v2.xlsx");
+        assert_eq!(m.stem, "甲、乙");
     }
     #[test]
     fn single_side_file_is_left_alone() {
