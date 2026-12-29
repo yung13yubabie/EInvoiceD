@@ -52,7 +52,7 @@ impl App {
         if s.frame % 2 == 0 {
             s.actions += 1;
             let n = self.finals.len();
-            match s.next() % 24 {
+            match s.next() % 28 {
                 0 | 1 => self.tab = Tab::Sales,
                 2..=5 => self.tab = Tab::Purchase,
                 6 => self.tab = Tab::Checks,
@@ -107,13 +107,28 @@ impl App {
                 }
                 22 => self.toast("soak"),
                 23 if s.actions % 100 == 0 => self.recompute(),
+                24 => self.tab = Tab::Covers,
+                25 => self.tab = Tab::Clients,
+                26 if s.actions % 30 == 0 => {
+                    // add the loaded client to the cover list again: same client and period replace
+                    if let Some(e) = self.current_cover() {
+                        self.covers.upsert(e);
+                        let _ = self.covers.save();
+                    }
+                }
+                27 if s.actions % 50 == 0 => {
+                    self.note_client_from_data();
+                    if self.covers.list.len() > 1 {
+                        self.covers.list.swap(0, 1);
+                    }
+                }
                 _ => {}
             }
         }
         let elapsed = s.start.elapsed().as_secs();
         if s.last_log.elapsed().as_secs() >= 10 || s.frame == 1 {
             s.last_log = Instant::now();
-            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len());
+            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={} covers={} clients={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len(), self.covers.list.len(), self.clients.list.len());
             let _ = s.log.flush();
         }
         if elapsed >= s.secs {

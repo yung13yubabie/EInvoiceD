@@ -67,6 +67,10 @@ fn write_sheet(
     // written exactly as in the source file; matched without whitespace
     let headers: Vec<String> = original.iter().map(|h| norm(h)).collect();
     let n = headers.len();
+    if n + extra_heads.len() == 0 {
+        // the source file had no such sheet (e.g. no 明細): leave the sheet empty
+        return Ok(());
+    }
     for (c, h) in original.iter().enumerate() {
         ws.write_string_with_format(0, c as u16, h, &f.head)?;
     }

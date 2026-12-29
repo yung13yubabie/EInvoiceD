@@ -13,6 +13,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("{} 筆，行業 {} 種 -> {dst}", db.len(), db.industries.len());
         return Ok(());
     }
+    // einvoice-desk --cli --docx covers.json clients.json out.docx  (writes the 證明單 from saved lists)
+    if let Some(i) = args.iter().position(|a| a == "--docx") {
+        let arg = |k: usize| args.get(i + k).ok_or("用法：--docx covers.json clients.json out.docx");
+        let covers: crate::cover::Covers = serde_json::from_str(&std::fs::read_to_string(arg(1)?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let mut clients: crate::cover::Clients = serde_json::from_str(&std::fs::read_to_string(arg(2)?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        clients.migrate_tags();
+        for w in crate::docx::write_covers(std::path::Path::new(arg(3)?), &covers.list, &clients)? {
+            println!("注意：{w}");
+        }
+        println!("{} 家 -> {}", covers.list.len(), arg(3)?);
+        return Ok(());
+    }
     let mut subject = String::new();
     let mut out = PathBuf::from(".");
     let mut files = Vec::new();
@@ -31,10 +43,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let rules = Rules::default();
+    let mut parts = Vec::new();
     for p in files {
-        let mut ds = import::read_file(&p, &subject)?;
+        let ds = import::read_file(&p, &subject)?;
         let subj = if subject.is_empty() { import::guess_subject(&ds) } else { subject.clone() };
-        ds.kind = import::guess_kind(&ds.file_name, &subj, &ds.invoices);
+        // a file holding both 進項 and 銷項 is split by the subject (its dominant 統編)
+        let mixed_subj = if subject.is_empty() { import::subject_of(&ds) } else { subject.clone() };
+        let split = import::split_mixed(ds, &mixed_subj);
+        if split.len() > 1 {
+            parts.extend(split.into_iter().map(|d| (d, mixed_subj.clone(), true)));
+        } else {
+            parts.extend(split.into_iter().map(|d| (d, subj.clone(), false)));
+        }
+    }
+    // what the cover needs, per subject: (銷項 dataset + report, 進項 dataset + final classes)
+    let mut covers: std::collections::BTreeMap<String, (Option<(Dataset, sales::SalesReport)>, Option<(Dataset, Vec<Option<classify::Cat>>)>)> = Default::default();
+    for (mut ds, subj, was_split) in parts {
+        if !was_split {
+            ds.kind = import::guess_kind(&ds.file_name, &subj, &ds.invoices);
+        }
         println!("== {} ({}) 主體 {subj}: {} 張, {} 筆明細", ds.file_name, ds.kind.label(), ds.invoices.len(), ds.detail.rows.len());
         for i in sales::checks(&ds) {
             println!("  檢核 {} {}", i.number, i.text);
@@ -49,6 +76,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 println!("  不計入 {}（作廢 {}）", rep.excluded, rep.voided);
                 export::export_sales(&out.join(export::file_name(&ds, "申報彙總")), &ds, &rep, &subj)?;
+                covers.entry(subj.clone()).or_default().0 = Some((ds, rep));
             }
             Kind::Purchase => {
                 let judges: Vec<_> = ds.invoices.iter().map(|v| classify::judge(v, &subj, db.as_ref(), &rules)).collect();
@@ -63,6 +91,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 let finals: Vec<export::Final> = judges.iter().map(|j| export::Final { judge: j, cat: j.cat, nature: j.nature, moved: false, note: String::new() }).collect();
                 export::export_purchases(&out.join(export::file_name(&ds, "扣抵判斷")), &ds, &finals, &subj, None)?;
+                let cats = judges.iter().map(|j| j.included.then_some(j.cat)).collect();
+                covers.entry(subj.clone()).or_default().1 = Some((ds, cats));
+            }
+        }
+    }
+    for (subj, (s, p)) in &covers {
+        let e = crate::cover::build_entry(subj, s.as_ref().map(|(d, r)| (d, r)), p.as_ref().map(|(d, c)| (d, c.as_slice())));
+        if let Some(e) = e {
+            let f = |x: &crate::cover::Sums| format!("{} 張 未稅 {} 稅 {} 含稅 {}", x.count, fmt_money(x.untaxed), fmt_money(x.tax), fmt_money(x.total));
+            println!("== 封面 {subj} {}", period_label(e.period));
+            if e.has_sales {
+                println!("  銷項 {}（作廢 {}）", f(&e.sales), e.sales_voided);
+                println!("  使用 {}", e.used.iter().map(|r| r.text()).collect::<Vec<_>>().join("、"));
+                println!("  空白 {}", e.blank.iter().map(|r| r.text()).collect::<Vec<_>>().join("、"));
+            }
+            if e.has_purchase {
+                println!("  進項可扣 {}", f(&e.in_yes));
+                println!("  進項不可扣 {}", f(&e.in_no));
+                println!("  人工 {} 張", e.in_manual);
             }
         }
     }

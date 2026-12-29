@@ -235,3 +235,110 @@ mod date_tests {
         assert_eq!(super::excel_serial_to_text(46361.0), "2026-12-05");
     }
 }
+
+/// The 統編 that appears most often as seller or buyer (all-zero B2C buyers left out):
+/// in a file of one company's invoices that is the company itself.
+pub fn dominant_id(invoices: &[Invoice]) -> String {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for v in invoices {
+        for id in [v.seller_id.trim(), v.buyer_id.trim()] {
+            if crate::tin::is_8_digits(id) && !crate::tin::is_b2c_buyer(id) {
+                *count.entry(id).or_default() += 1;
+            }
+        }
+    }
+    let mut best: Vec<(&str, usize)> = count.into_iter().collect();
+    best.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    best.first().map(|(k, _)| k.to_string()).unwrap_or_default()
+}
+
+/// The subject of a file: the 8 digits at the start of its name, else the dominant 統編.
+pub fn subject_of(ds: &Dataset) -> String {
+    let stem = ds.file_name.split(['_', '-', ' ', '.']).next().unwrap_or("");
+    if crate::tin::is_8_digits(stem) && ds.invoices.iter().any(|v| v.seller_id.trim() == stem || v.buyer_id.trim() == stem) {
+        return stem.to_string();
+    }
+    dominant_id(&ds.invoices)
+}
+
+/// Whether `split_mixed` would split this file by `subject`.
+pub fn split_mixed_check(ds: &Dataset, subject: &str) -> bool {
+    let s = subject.trim();
+    !s.is_empty() && ds.invoices.iter().any(|v| v.seller_id.trim() == s) && ds.invoices.iter().any(|v| v.buyer_id.trim() == s)
+}
+
+/// A file holding both 銷項 (subject is the seller) and 進項 (subject is the buyer) is split in two.
+/// Files with only one side come back as they are, so single 進項 / 銷項 files work exactly as before.
+pub fn split_mixed(ds: Dataset, subject: &str) -> Vec<Dataset> {
+    let s = subject.trim();
+    let sells = ds.invoices.iter().filter(|v| v.seller_id.trim() == s).count();
+    let buys = ds.invoices.iter().filter(|v| v.buyer_id.trim() == s).count();
+    if s.is_empty() || sells == 0 || buys == 0 {
+        return vec![ds];
+    }
+    let neither = ds.invoices.len() - ds.invoices.iter().filter(|v| v.seller_id.trim() == s || v.buyer_id.trim() == s).count();
+    let mut out = Vec::new();
+    for kind in [Kind::Sales, Kind::Purchase] {
+        let keep: std::collections::HashSet<&str> = ds
+            .invoices
+            .iter()
+            .filter(|v| if kind == Kind::Sales { v.seller_id.trim() == s } else { v.buyer_id.trim() == s && v.seller_id.trim() != s })
+            .map(|v| v.number.as_str())
+            .collect();
+        let pick = |sh: &Sheet| {
+            let col = sh.col("發票號碼").unwrap_or(0);
+            Sheet { name: sh.name.clone(), headers: sh.headers.clone(), rows: sh.rows.iter().filter(|r| keep.contains(r.get(col).map(|x| x.as_str()).unwrap_or(""))).cloned().collect() }
+        };
+        let (head, detail) = (pick(&ds.head), pick(&ds.detail));
+        let Ok(mut part) = build(head, detail, &ds.file_name, s) else { continue };
+        part.kind = kind;
+        part.stem = ds.stem.clone();
+        if neither > 0 {
+            part.warnings.push(format!("有 {neither} 張發票的買方和賣方都不是 {s}，沒有放進進項或銷項"));
+        }
+        out.push(part);
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    fn sheet(rows: &[(&str, &str, &str)]) -> (Sheet, Sheet) {
+        let h = ["發票號碼", "發票狀態", "發票日期", "買方統一編號", "買方名稱", "賣方統一編號", "賣方名稱", "銷售額合計", "應稅銷售額", "零稅銷售額", "免稅銷售額", "營業稅", "總計"];
+        let head = Sheet {
+            name: "btb411w_xls1".into(),
+            headers: h.iter().map(|s| s.to_string()).collect(),
+            rows: rows
+                .iter()
+                .map(|(no, buyer, seller)| [*no, "開立已確認", "2026-09-05 10:00:00", buyer, "", seller, "範例", "1000", "1000", "0", "0", "50", "1050"].iter().map(|s| s.to_string()).collect())
+                .collect(),
+        };
+        let detail = Sheet {
+            name: "btb411w_xls2".into(),
+            headers: ["發票號碼", "品名", "金額"].iter().map(|s| s.to_string()).collect(),
+            rows: rows.iter().map(|(no, _, _)| vec![no.to_string(), "影印紙".into(), "1000".into()]).collect(),
+        };
+        (head, detail)
+    }
+    #[test]
+    fn mixed_file_splits_by_subject() {
+        let (h, d) = sheet(&[("AA00000001", "99990015", "99990004"), ("AA00000002", "00000000", "99990004"), ("BB00000001", "99990004", "99990028"), ("CC00000001", "99990036", "99990042")]);
+        let ds = build(h, d, "混合.xlsx", "").unwrap();
+        assert_eq!(subject_of(&ds), "99990004");
+        let parts = split_mixed(ds, "99990004");
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0].kind, parts[0].invoices.len(), parts[0].detail.rows.len()), (Kind::Sales, 2, 2));
+        assert_eq!((parts[1].kind, parts[1].invoices.len(), parts[1].detail.rows.len()), (Kind::Purchase, 1, 1));
+        assert!(parts[1].warnings.iter().any(|w| w.contains("1 張")));
+    }
+    #[test]
+    fn single_side_file_is_left_alone() {
+        let (h, d) = sheet(&[("AA00000001", "99990015", "99990004"), ("AA00000002", "00000000", "99990004")]);
+        let ds = build(h, d, "99990004_銷項_x.xlsx", "").unwrap();
+        let n = ds.invoices.len();
+        let parts = split_mixed(ds, "99990004");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].invoices.len(), n);
+    }
+}

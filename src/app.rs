@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
+mod clients;
 mod colfilter;
 #[cfg(feature = "soak")]
 mod soak;
@@ -73,6 +74,8 @@ enum Tab {
     Sales,
     Purchase,
     Checks,
+    Covers,
+    Clients,
     BizDb,
     Rules,
 }
@@ -141,6 +144,12 @@ pub struct App {
     toasts: Vec<Toast>,
     scroll_to_selected: bool,
     font_missing: bool,
+    clients: crate::cover::Clients,
+    covers: crate::cover::Covers,
+    /// a file that held both 進項 and 銷項, kept so a changed 主體 can split it again
+    mixed_raw: Option<Dataset>,
+    ui_clients: clients::ClientsUi,
+    ui_covers: clients::CoversUi,
     #[cfg(feature = "soak")]
     soak: Option<soak::Soak>,
 }
@@ -202,9 +211,21 @@ impl App {
             toasts: Vec::new(),
             scroll_to_selected: false,
             font_missing,
+            clients: Default::default(),
+            covers: Default::default(),
+            mixed_raw: None,
+            ui_clients: Default::default(),
+            ui_covers: Default::default(),
             #[cfg(feature = "soak")]
             soak: soak::Soak::from_env(),
         };
+        let (clients, e1) = crate::cover::Clients::load();
+        let (covers, e2) = crate::cover::Covers::load();
+        app.clients = clients;
+        app.covers = covers;
+        for e in [e1, e2].into_iter().flatten() {
+            app.warn(e);
+        }
         if app.font_missing {
             app.warn("找不到中文字型，中文可能顯示成方塊。可在 exe 旁的 fonts 資料夾放一個 .ttf 或 .ttc。");
         }
@@ -329,41 +350,101 @@ impl App {
         }
         let subject = self.subject();
         match import::read_file(p, &subject) {
-            Ok(mut ds) => {
-                if subject.is_empty() {
-                    self.cfg.subject = import::guess_subject(&ds);
-                    self.cfg.save();
-                    ds.kind = import::guess_kind(&ds.file_name, &self.cfg.subject, &ds.invoices);
-                }
+            Ok(ds) => {
                 if let Some(dir) = p.parent() {
                     self.cfg.last_dir = Some(dir.to_path_buf());
                 }
-                let kind = ds.kind;
-                let slot = if kind == Kind::Sales { &mut self.sales_ds } else { &mut self.purchase_ds };
-                let (merged, msg, warn) = match slot.take() {
-                    Some(old) => match import::merge(&old.ds, &ds, &self.cfg.subject) {
-                        Ok(m) => {
-                            let msg = format!("「{name}」併入{}，共 {} 張", kind.label(), m.invoices.len());
-                            (m, msg, false)
-                        }
-                        Err(e) => (ds, format!("{e}，改用新檔"), true),
-                    },
-                    None => {
-                        let msg = format!("匯入{}「{name}」：{} 張發票、{} 筆明細", kind.label(), ds.invoices.len(), ds.detail.rows.len());
-                        (ds, msg, false)
+                let in_file = |s: &str| !s.is_empty() && ds.invoices.iter().any(|v| v.seller_id.trim() == s || v.buyer_id.trim() == s);
+                let detected = import::subject_of(&ds);
+                let mut subj = subject.clone();
+                if subj.is_empty() {
+                    // a mixed file is recognised by its dominant 統編, a single file as before
+                    subj = if import::split_mixed_check(&ds, &detected) { detected.clone() } else { import::guess_subject(&ds) };
+                } else if !in_file(&subj) && !detected.is_empty() {
+                    // the file is another client's: start that client fresh instead of mixing two clients
+                    if self.sales_ds.is_some() || self.purchase_ds.is_some() {
+                        self.toast(format!("這個檔是 {detected} 的，已換成這家，前一家的發票已清掉（封面清單和客戶設定都還在）"));
                     }
-                };
-                *slot = Some(Loaded { ds: merged, issues: vec![], sales: None, judges: vec![] });
-                if warn { self.warn(msg) } else { self.toast(msg) }
-                if kind == Kind::Purchase {
+                    self.sales_ds = None;
+                    self.purchase_ds = None;
+                    self.mixed_raw = None;
                     self.selected = None;
                     self.ticked.clear();
+                    subj = detected.clone();
                 }
-                self.tab = if kind == Kind::Sales { Tab::Sales } else { Tab::Purchase };
+                if subj != subject {
+                    self.cfg.subject = subj.clone();
+                }
+                self.cfg.save();
+                let raw = ds.clone();
+                let parts = import::split_mixed(ds, &subj);
+                let was_split = parts.len() > 1;
+                self.mixed_raw = was_split.then_some(raw);
+                let mut last_kind = Kind::Sales;
+                for mut part in parts {
+                    if !was_split {
+                        part.kind = import::guess_kind(&part.file_name, &subj, &part.invoices);
+                    }
+                    last_kind = part.kind;
+                    self.add_dataset(part, &name, was_split);
+                }
+                if was_split {
+                    self.toast(format!("「{name}」同時有進項和銷項，已依主體 {subj} 分開"));
+                }
+                self.tab = if last_kind == Kind::Sales && !was_split { Tab::Sales } else { Tab::Purchase };
                 self.recompute();
+                self.note_client_from_data();
             }
             Err(e) => self.warn(format!("「{name}」：{e}")),
         }
+    }
+
+    /// Puts one 進項 or 銷項 dataset in its slot; a second file of the same kind is merged.
+    /// A split file replaces what is there, since it is the whole period of that client.
+    fn add_dataset(&mut self, ds: Dataset, name: &str, replace: bool) {
+        let kind = ds.kind;
+        let slot = if kind == Kind::Sales { &mut self.sales_ds } else { &mut self.purchase_ds };
+        let old = if replace { None } else { slot.take() };
+        let (merged, msg, warn) = match old {
+            Some(old) => match import::merge(&old.ds, &ds, &self.cfg.subject) {
+                Ok(m) => {
+                    let msg = format!("「{name}」併入{}，共 {} 張", kind.label(), m.invoices.len());
+                    (m, msg, false)
+                }
+                Err(e) => (ds, format!("{e}，改用新檔"), true),
+            },
+            None => {
+                let msg = format!("匯入{}「{name}」：{} 張發票、{} 筆明細", kind.label(), ds.invoices.len(), ds.detail.rows.len());
+                (ds, msg, false)
+            }
+        };
+        *slot = Some(Loaded { ds: merged, issues: vec![], sales: None, judges: vec![] });
+        if warn {
+            self.warn(msg)
+        } else {
+            self.toast(msg)
+        }
+        if kind == Kind::Purchase {
+            self.selected = None;
+            self.ticked.clear();
+        }
+    }
+
+    /// After the 主體 is changed by hand, a mixed file is split again by the new 統編.
+    fn resplit_mixed(&mut self) {
+        let Some(raw) = self.mixed_raw.clone() else { return };
+        let subj = self.subject();
+        let parts = import::split_mixed(raw, &subj);
+        if parts.len() < 2 {
+            return;
+        }
+        self.sales_ds = None;
+        self.purchase_ds = None;
+        for p in parts {
+            let name = p.file_name.clone();
+            self.add_dataset(p, &name, true);
+        }
+        self.toast(format!("已依主體 {subj} 重新分開進項和銷項"));
     }
 
     fn pick_files(&mut self) {
@@ -505,6 +586,8 @@ impl App {
             (Tab::Sales, ic::ARROW_CIRCLE_UP, "銷項彙總", None),
             (Tab::Purchase, ic::ARROW_CIRCLE_DOWN, "進項判斷", (n_manual > 0).then(|| n_manual.to_string())),
             (Tab::Checks, ic::LIST_CHECKS, "檢核", (n_issue > 0).then(|| n_issue.to_string())),
+            (Tab::Covers, ic::FILE_TEXT, "封面清單", (!self.covers.list.is_empty()).then(|| self.covers.list.len().to_string())),
+            (Tab::Clients, ic::ADDRESS_BOOK, "客戶設定", None),
             (Tab::BizDb, ic::BUILDINGS, "統編查詢", None),
             (Tab::Rules, ic::SLIDERS_HORIZONTAL, "判斷規則", None),
         ];
@@ -539,6 +622,9 @@ impl App {
             let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.subject).desired_width(f32::INFINITY).hint_text("8 碼統編"));
             if r.changed() {
                 self.cfg.save();
+                if crate::tin::is_8_digits(self.cfg.subject.trim()) {
+                    self.resplit_mixed();
+                }
                 self.recompute();
             }
             ui.label(RichText::new("主體統編").size(12.0).weak());
@@ -555,6 +641,7 @@ impl App {
                 {
                     self.sales_ds = None;
                     self.purchase_ds = None;
+                    self.mixed_raw = None;
                     self.finals.clear();
                     self.selected = None;
                     self.ticked.clear();
@@ -1521,6 +1608,8 @@ impl eframe::App for App {
             Tab::Sales => self.sales_tab(ui),
             Tab::Purchase => self.purchase_tab(ui),
             Tab::Checks => self.checks_tab(ui),
+            Tab::Covers => self.covers_tab(ui),
+            Tab::Clients => self.clients_tab(ui),
             Tab::BizDb => self.bizdb_tab(ui),
             Tab::Rules => self.rules_tab(ui),
         });

@@ -6,6 +6,8 @@ mod bizdb;
 mod classify;
 mod cli;
 mod config;
+mod cover;
+mod docx;
 mod export;
 mod fonts;
 mod import;
