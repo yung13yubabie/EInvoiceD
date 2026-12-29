@@ -20,6 +20,7 @@ use std::time::Instant;
 
 mod clients;
 mod colfilter;
+mod learn;
 #[cfg(feature = "soak")]
 mod soak;
 
@@ -37,16 +38,13 @@ struct Overrides {
 }
 
 impl Overrides {
-    fn path() -> PathBuf {
-        config::data_dir().join("manual.json")
+    const FILE: &'static str = "manual.json";
+    /// A damaged manual.json is kept aside and reported, never silently replaced.
+    fn load() -> (Overrides, Option<String>) {
+        crate::cover::load_json(Self::FILE)
     }
-    fn load() -> Overrides {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-    }
-    fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), s);
-        }
+    fn save(&self) -> Result<(), String> {
+        crate::cover::save_json(Self::FILE, self)
     }
     fn key(subject: &str, number: &str) -> String {
         format!("{subject}|{number}")
@@ -118,6 +116,8 @@ pub struct App {
     sales_ds: Option<Loaded>,
     purchase_ds: Option<Loaded>,
     overrides: Overrides,
+    memory: crate::memory::Memory,
+    ui_learn: learn::LearnUi,
     finals: Vec<FinalRow>,
     rules: Rules,
     rule_text: RuleText,
@@ -179,7 +179,8 @@ impl App {
         if (cfg.zoom - 1.0).abs() > 0.01 && cfg.zoom > 0.3 {
             cc.egui_ctx.set_zoom_factor(cfg.zoom);
         }
-        let rules = Rules::load(&rules_path());
+        let (rules, rules_warn) = Rules::load();
+        let (overrides, overrides_warn) = Overrides::load();
         let mut app = App {
             rule_text: RuleText::from(&rules),
             rules_conflict: rules.mark_conflict_to_manual,
@@ -187,7 +188,9 @@ impl App {
             cfg,
             sales_ds: None,
             purchase_ds: None,
-            overrides: Overrides::load(),
+            overrides,
+            memory: Default::default(),
+            ui_learn: Default::default(),
             finals: Vec::new(),
             db: None,
             db_rx: None,
@@ -221,9 +224,12 @@ impl App {
         };
         let (clients, e1) = crate::cover::Clients::load();
         let (covers, e2) = crate::cover::Covers::load();
+        let (memory, e3) = crate::memory::Memory::load();
         app.clients = clients;
         app.covers = covers;
-        for e in [e1, e2].into_iter().flatten() {
+        app.memory = memory;
+        app.ui_learn.legacy_keys = app.overrides.map.keys().cloned().collect();
+        for e in [rules_warn, overrides_warn, e1, e2, e3].into_iter().flatten() {
             app.warn(e);
         }
         if app.font_missing {
@@ -300,6 +306,7 @@ impl App {
     }
 
     fn recompute(&mut self) {
+        self.ui_learn.hits = None;
         let subject = self.subject();
         let db = self.db.clone();
         for l in [&mut self.sales_ds, &mut self.purchase_ds].into_iter().flatten() {
@@ -308,7 +315,7 @@ impl App {
             l.judges = Vec::new();
             match l.ds.kind {
                 Kind::Sales => l.sales = Some(sales::report(&l.ds, &subject)),
-                Kind::Purchase => l.judges = l.ds.invoices.iter().map(|v| classify::judge(v, &subject, db.as_deref(), &self.rules)).collect(),
+                Kind::Purchase => l.judges = l.ds.invoices.iter().map(|v| classify::judge_with(v, &subject, db.as_deref(), &self.rules, Some(&self.memory))).collect(),
             }
         }
         self.refresh_finals();
@@ -460,6 +467,16 @@ impl App {
     }
 
     fn set_override(&mut self, i: usize, cat: Option<Cat>, nature: Option<Nature>) {
+        let before = self.finals.get(i).map(|f| f.cat);
+        self.set_override_only(i, cat, nature);
+        if let Some(c) = cat {
+            if self.cfg.learn && before != Some(c) {
+                self.offer_remember(i, c, false);
+            }
+        }
+    }
+
+    fn set_override_only(&mut self, i: usize, cat: Option<Cat>, nature: Option<Nature>) {
         let Some(l) = &self.purchase_ds else { return };
         let key = Overrides::key(&self.subject(), &l.ds.invoices[i].number);
         let o = self.overrides.map.entry(key.clone()).or_default();
@@ -472,7 +489,7 @@ impl App {
         if o.cat.is_none() && o.nature.is_none() && o.note.is_empty() {
             self.overrides.map.remove(&key);
         }
-        self.overrides.save();
+        self.save_overrides();
         self.refresh_finals();
     }
 
@@ -489,10 +506,16 @@ impl App {
         }
     }
 
+    fn save_overrides(&mut self) {
+        if let Err(e) = self.overrides.save() {
+            self.warn(format!("手動調整存不進去：{e}"));
+        }
+    }
+
     fn reset_override(&mut self, i: usize) {
         let Some(l) = &self.purchase_ds else { return };
         self.overrides.map.remove(&Overrides::key(&self.subject(), &l.ds.invoices[i].number));
-        self.overrides.save();
+        self.save_overrides();
         self.refresh_finals();
     }
 
@@ -851,6 +874,7 @@ impl App {
             style::empty_state(ui, ic::FILE_ARROW_DOWN, "還沒有進項資料", "按「匯入發票檔」，或把平台下載的進項 xlsx 拖進視窗。\n檔案只在這台電腦讀取，不會上網。");
             return;
         }
+        self.legacy_banner(ui);
         let dark = style::is_dark(ui);
         let l = self.purchase_ds.as_ref().unwrap();
         let included: Vec<usize> = (0..l.judges.len()).filter(|&i| l.judges[i].included).collect();
@@ -973,6 +997,9 @@ impl App {
             }
             ui.separator();
             ui.checkbox(&mut self.auto_next, "移動後跳下一張");
+            if ui.checkbox(&mut self.cfg.learn, "移動時記住品名").on_hover_text("移到可扣或不能扣時，把品名記在這家客戶底下，下次直接套用").changed() {
+                self.cfg.save();
+            }
             if ui.checkbox(&mut self.cfg.split_export, "匯出時三類分三個檔").changed() {
                 self.cfg.save();
             }
@@ -1092,10 +1119,15 @@ impl App {
         }
         if let Some(c) = bulk {
             let ids: Vec<usize> = self.ticked.iter().copied().filter(|i| idx.contains(i)).collect();
+            let before: Vec<Option<Cat>> = ids.iter().map(|&i| self.finals.get(i).map(|f| f.cat)).collect();
             for &i in &ids {
-                self.set_override(i, Some(c), None);
+                self.set_override_only(i, Some(c), None);
             }
             self.toast(format!("{} 張移到{}", ids.len(), c.label()));
+            if self.cfg.learn {
+                let moved: Vec<usize> = ids.iter().zip(&before).filter(|(_, b)| **b != Some(c)).map(|(&i, _)| i).collect();
+                self.offer_remember_bulk(&moved, c);
+            }
             self.ticked.clear();
         }
         // keyboard: ↑↓ walk the list, 1/2/3 move the selected invoice, Esc closes the pane
@@ -1136,6 +1168,7 @@ impl App {
         let mut set_cat = None;
         let mut set_nat = None;
         let mut reset = false;
+        let mut remember = false;
         let mut close = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1188,9 +1221,16 @@ impl App {
                     }
                 }
             });
-            if f.moved && ui.button(format!("{} 恢復規則判斷", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                reset = true;
-            }
+            ui.horizontal(|ui| {
+                if f.moved && ui.button(format!("{} 恢復規則判斷", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                    reset = true;
+                }
+                if f.cat != Cat::Manual
+                    && ui.button(format!("{} 記住品名…", ic::BRAIN)).on_hover_text(format!("把這張的品名記成「{}」，只用在這家客戶", f.cat.label())).clicked()
+                {
+                    remember = true;
+                }
+            });
             if !j.account.is_empty() {
                 ui.label(RichText::new(format!("建議科目：{}", j.account)).weak());
             }
@@ -1225,6 +1265,9 @@ impl App {
         }
         if reset {
             self.reset_override(i);
+        }
+        if remember {
+            self.offer_remember(i, f.cat, true);
         }
         if set_cat.is_some() || set_nat.is_some() {
             self.move_and_next(i, set_cat, set_nat);
@@ -1480,7 +1523,9 @@ impl App {
             }
             ui.label(RichText::new(format!("存在 {}", rules_path().display())).size(12.0).weak());
         });
-        ui.label(RichText::new("每行一條：關鍵字 | 原因 | 建議科目。順序：品名不能扣 → 品名人工 → 品名可扣 → 查賣方行業（不能扣 → 人工 → 可扣）→ 都沒對到就人工判斷。").size(12.0).weak());
+        ui.label(RichText::new("每行一條：關鍵字 | 原因 | 建議科目。順序：記住的品名 → 品名不能扣 → 品名人工 → 品名可扣 → 查賣方行業（不能扣 → 人工 → 可扣）→ 都沒對到就人工判斷。").size(12.0).weak());
+        self.learned_section(ui);
+        ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt("rules_scroll").show(ui, |ui| {
             let t = &mut self.rule_text;
             let area = |ui: &mut Ui, title: &str, s: &mut String, rows: usize| {
@@ -1507,7 +1552,9 @@ impl App {
             self.rules = Rules::default();
             self.rule_text = RuleText::from(&self.rules);
             self.rules_conflict = self.rules.mark_conflict_to_manual;
-            let _ = self.rules.save(&rules_path());
+            if let Err(e) = self.rules.save() {
+                self.warn(format!("判斷規則存不進去：{e}"));
+            }
             self.recompute();
             self.toast("已恢復預設規則");
         }
@@ -1526,7 +1573,7 @@ impl App {
                 asset_threshold: t.threshold.trim().parse().unwrap_or(80_000),
                 mark_conflict_to_manual: self.rules_conflict,
             };
-            match self.rules.save(&rules_path()) {
+            match self.rules.save() {
                 Ok(()) => self.toast("規則已套用並存檔"),
                 Err(e) => self.warn(format!("規則已套用，但存檔失敗：{e}")),
             }
@@ -1613,6 +1660,7 @@ impl eframe::App for App {
             Tab::BizDb => self.bizdb_tab(ui),
             Tab::Rules => self.rules_tab(ui),
         });
+        self.remember_dialog(&ctx);
         style::show_toasts(&ctx, &mut self.toasts);
         self.drop_overlay(&ctx);
     }

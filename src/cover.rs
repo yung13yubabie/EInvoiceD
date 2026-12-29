@@ -34,25 +34,60 @@ fn json_path(name: &str) -> PathBuf {
     config::data_dir().join(name)
 }
 
+/// Files that were there but couldn't be read or set aside this run: saving them is refused,
+/// so an empty list never overwrites what he has on disk.
+static NO_SAVE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn block_saving(name: &str) {
+    if let Ok(mut v) = NO_SAVE.lock() {
+        if !v.iter().any(|x| x == name) {
+            v.push(name.to_string());
+        }
+    }
+}
+
 /// Reads a list. A file that can't be read as JSON is renamed to `….壞檔-<time>.json`, never
-/// overwritten, so a damaged file can't silently wipe the list on the next save.
-fn load_json<T: Default + for<'a> Deserialize<'a>>(name: &str) -> (T, Option<String>) {
+/// overwritten, so a damaged file can't silently wipe the list on the next save. A file that
+/// can't be read at all (locked, no permission) or can't be renamed is left alone, and saving
+/// it is refused for the rest of this run.
+pub(crate) fn load_json<T: Default + for<'a> Deserialize<'a>>(name: &str) -> (T, Option<String>) {
     let p = json_path(name);
-    let Ok(text) = std::fs::read_to_string(&p) else { return (T::default(), None) };
-    match serde_json::from_str(&text) {
+    let bytes = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (T::default(), None),
+        Err(e) => {
+            block_saving(name);
+            return (T::default(), Some(format!("{name} 讀不到（{e}），這次先不用它，也不會存檔蓋掉它")));
+        }
+    };
+    let parsed = std::str::from_utf8(&bytes).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(t).map_err(|e| e.to_string()));
+    match parsed {
         Ok(v) => (v, None),
         Err(e) => {
             let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S").to_string();
-            let bad = p.with_file_name(format!("{}.壞檔-{stamp}.json", name.trim_end_matches(".json")));
-            let moved = std::fs::rename(&p, &bad).is_ok();
-            let where_ = if moved { format!("，原檔改名留在 {}", bad.display()) } else { String::new() };
-            (T::default(), Some(format!("{name} 讀不出來（{e}）{where_}")))
+            let stem = name.trim_end_matches(".json");
+            // never land on an earlier kept-aside file
+            let mut bad = p.with_file_name(format!("{stem}.壞檔-{stamp}.json"));
+            let mut k = 2;
+            while bad.exists() {
+                bad = p.with_file_name(format!("{stem}.壞檔-{stamp}-{k}.json"));
+                k += 1;
+            }
+            if std::fs::rename(&p, &bad).is_ok() {
+                (T::default(), Some(format!("{name} 讀不出來（{e}），原檔改名留在 {}", bad.display())))
+            } else {
+                block_saving(name);
+                (T::default(), Some(format!("{name} 讀不出來（{e}），這次先不用它，也不會存檔蓋掉它")))
+            }
         }
     }
 }
 
 /// Writes through a temporary file so a crash mid-write can't leave half a file.
-fn save_json<T: Serialize>(name: &str, v: &T) -> Result<(), String> {
+pub(crate) fn save_json<T: Serialize>(name: &str, v: &T) -> Result<(), String> {
+    if NO_SAVE.lock().is_ok_and(|x| x.iter().any(|n| n == name)) {
+        return Err(format!("{name} 開啟時讀不到，這次不存，免得蓋掉原檔"));
+    }
     let s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     let p = json_path(name);
     let tmp = p.with_extension("json.tmp");
@@ -354,6 +389,20 @@ mod tests {
         c.upsert(CoverEntry { id: "99990004".into(), ..Default::default() });
         c.save().unwrap();
         assert_eq!(Covers::load().0.list.len(), 1);
+        // not UTF-8, twice within one second: both kept aside, neither overwritten
+        for _ in 0..2 {
+            std::fs::write(dir.join("covers.json"), [0xff, 0xfe, b'x']).unwrap();
+            let (c, err) = Covers::load();
+            assert!(c.list.is_empty() && err.is_some());
+        }
+        let kept = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("壞檔")).count();
+        assert_eq!(kept, 3);
+        // there but unreadable (here: a folder in its place): left alone, and saving is refused
+        std::fs::create_dir_all(dir.join("clients.json")).unwrap();
+        let (c, err) = Clients::load();
+        assert!(c.list.is_empty() && err.is_some());
+        assert!(c.save().is_err());
+        assert!(dir.join("clients.json").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

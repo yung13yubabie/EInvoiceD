@@ -124,12 +124,13 @@ impl Default for Rules {
 }
 
 impl Rules {
-    pub fn load(path: &std::path::Path) -> Rules {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    pub const FILE: &'static str = "rules.json";
+    /// A damaged rules.json is kept aside and reported, never silently replaced by the defaults.
+    pub fn load() -> (Rules, Option<String>) {
+        crate::cover::load_json(Self::FILE)
     }
-    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
-        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, s).map_err(|e| e.to_string())
+    pub fn save(&self) -> Result<(), String> {
+        crate::cover::save_json(Self::FILE, self)
     }
 }
 

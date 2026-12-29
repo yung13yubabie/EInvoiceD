@@ -3,6 +3,7 @@
 
 use crate::bizdb::BizDb;
 use crate::model::*;
+use crate::memory::Memory;
 use crate::rules::{self, Rules};
 use serde::{Deserialize, Serialize};
 
@@ -126,7 +127,13 @@ fn subject_industry(db: Option<&BizDb>, subject: &str) -> Vec<String> {
     db.and_then(|d| d.get(subject)).map(|e| e.industries.iter().map(|(c, _)| c[..4].to_string()).collect()).unwrap_or_default()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge {
+    judge_with(v, subject, db, r, None)
+}
+
+/// Same as `judge`, with the item names he has had remembered deciding those items first.
+pub fn judge_with(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules, mem: Option<&Memory>) -> Judge {
     let mut j = Judge { included: true, cat: Cat::Manual, reason: String::new(), nature: Nature::Expense, account: String::new(), lines: Vec::new() };
     if v.status != crate::sales::OK_STATUS {
         j.included = false;
@@ -147,6 +154,7 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
     let seller_same_trade = !subj_ind.is_empty()
         && db.and_then(|d| d.get(&v.seller_id)).is_some_and(|e| e.industries.iter().any(|(c, _)| subj_ind.contains(&c[..4].to_string())));
     // judge each line
+    let mut from_memory_no = false;
     for l in &v.lines {
         let name = l.name.trim();
         let mut lj = LineJudge { cat: None, reason: String::new(), nature: Nature::Expense, account: String::new() };
@@ -155,7 +163,12 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
             j.lines.push(lj);
             continue;
         }
-        if let Some(h) = rules::find(&r.item_no, name) {
+        if let Some(m) = mem.and_then(|m| m.lookup(name, subject)) {
+            // his own earlier decision on this item beats the built-in rules
+            lj.cat = m.cat;
+            lj.reason = format!("品名「{}」依你記住的品名：{}", short_name(name), m.cat.map(Cat::label).unwrap_or(""));
+            from_memory_no |= m.cat == Some(Cat::No);
+        } else if let Some(h) = rules::find(&r.item_no, name) {
             lj.cat = Some(Cat::No);
             lj.reason = format!("品名有「{}」：{}", h.kw, h.reason);
             lj.account = h.account.clone();
@@ -233,7 +246,7 @@ pub fn judge(v: &Invoice, subject: &str, db: Option<&BizDb>, r: &Rules) -> Judge
         cat = Cat::No;
         j.reason = format!("平台買受人註記「{mark}」");
     } else if mark.contains("得抵扣") {
-        if cat == Cat::No && r.mark_conflict_to_manual {
+        if cat == Cat::No && r.mark_conflict_to_manual && !from_memory_no {
             cat = Cat::Manual;
             j.reason = format!("平台已註記「{mark}」，但{}，要確認", j.reason);
         } else if cat == Cat::Manual {
@@ -347,5 +360,40 @@ mod tests {
         assert_eq!(judge(&m, "04595257", None, &r).cat, Cat::Manual);
         m.buyer_mark = "不得抵扣之進貨及費用".into();
         assert_eq!(judge(&inv("範例文具行", &[("A4", 500.0)]), "04595257", None, &r).cat, Cat::Yes);
+    }
+
+    #[test]
+    fn remembered_items() {
+        let r = Rules::default();
+        let mut m = Memory::default();
+        // two clients taught opposite answers for the same item
+        m.remember("咖啡豆 1kg", Cat::Yes, "04595257", "調整");
+        m.remember("咖啡豆 1kg", Cat::No, "10458575", "調整");
+        let mut v = inv("範例咖啡行", &[("咖啡豆 1kg", 800.0)]);
+        let a = judge_with(&v, "04595257", None, &r, Some(&m));
+        assert_eq!(a.cat, Cat::Yes);
+        assert!(a.reason.contains("依你記住的品名"), "{}", a.reason);
+        v.buyer_id = "10458575".into();
+        let b = judge_with(&v, "10458575", None, &r, Some(&m));
+        assert_eq!(b.cat, Cat::No);
+        // a third client has nothing remembered: same as no memory at all
+        v.buyer_id = "99990002".into();
+        assert_eq!(judge_with(&v, "99990002", None, &r, Some(&m)).reason, judge(&v, "99990002", None, &r).reason);
+        // one 不能扣 item still spoils the invoice, even when the rest is remembered as 可扣
+        m.remember("影印紙", Cat::Yes, "10458575", "調整");
+        let mut w = inv("範例商行", &[("影印紙", 500.0), ("咖啡豆 1kg", 800.0)]);
+        w.buyer_id = "10458575".into();
+        let c = judge_with(&w, "10458575", None, &r, Some(&m));
+        assert_eq!(c.cat, Cat::No);
+        assert!(c.reason.contains("第 2 項") && c.reason.contains("整張不能扣"), "{}", c.reason);
+        // a remembered 可扣 item beats a built-in 不能扣 keyword
+        m.remember("員工聚餐便當", Cat::Yes, "04595257", "調整");
+        let d = judge_with(&inv("某某餐廳", &[("員工聚餐便當", 800.0)]), "04595257", None, &r, Some(&m));
+        assert_eq!(d.cat, Cat::Yes);
+        // the platform's 得抵扣 mark doesn't soften a remembered 不能扣
+        let mut e = inv("範例咖啡行", &[("咖啡豆 1kg", 800.0)]);
+        e.buyer_id = "10458575".into();
+        e.buyer_mark = "得抵扣之進貨及費用".into();
+        assert_eq!(judge_with(&e, "10458575", None, &r, Some(&m)).cat, Cat::No);
     }
 }

@@ -43,6 +43,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let rules = Rules::default();
+    let (memory, mw) = crate::memory::Memory::load();
+    if let Some(w) = mw {
+        println!("注意：{w}");
+    }
+    if !memory.is_empty() {
+        println!("記住的品名 {} 個（{}）", memory.list.len(), crate::config::data_dir().join(crate::memory::FILE).display());
+    }
     let mut parts = Vec::new();
     for p in files {
         let ds = import::read_file(&p, &subject)?;
@@ -79,7 +86,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 covers.entry(subj.clone()).or_default().0 = Some((ds, rep));
             }
             Kind::Purchase => {
-                let judges: Vec<_> = ds.invoices.iter().map(|v| classify::judge(v, &subj, db.as_ref(), &rules)).collect();
+                let judges: Vec<_> = ds.invoices.iter().map(|v| classify::judge_with(v, &subj, db.as_ref(), &rules, Some(&memory))).collect();
                 for c in classify::Cat::ALL {
                     let n: Vec<_> = judges.iter().zip(&ds.invoices).filter(|(j, _)| j.included && j.cat == c).collect();
                     println!("  {}: {} 張 稅額 {}", c.label(), n.len(), fmt_money(n.iter().map(|(_, v)| v.tax).sum()));

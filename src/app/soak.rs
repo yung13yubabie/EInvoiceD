@@ -52,7 +52,7 @@ impl App {
         if s.frame % 2 == 0 {
             s.actions += 1;
             let n = self.finals.len();
-            match s.next() % 28 {
+            match s.next() % 32 {
                 0 | 1 => self.tab = Tab::Sales,
                 2..=5 => self.tab = Tab::Purchase,
                 6 => self.tab = Tab::Checks,
@@ -122,13 +122,37 @@ impl App {
                         self.covers.list.swap(0, 1);
                     }
                 }
+                28 | 29 => {
+                    // answer the which-items dialog: tick everything or let it go
+                    if let Some(a) = &mut self.ui_learn.ask {
+                        for x in &mut a.items {
+                            x.1 = true;
+                        }
+                        let a = self.ui_learn.ask.take().unwrap();
+                        if s.next() % 2 == 0 {
+                            self.apply_remember(a.items.into_iter().map(|x| x.0).collect(), a.cat, "調整");
+                        }
+                    }
+                }
+                30 if s.actions % 20 == 0 => {
+                    if let Some(prev) = self.ui_learn.undo.pop() {
+                        self.memory.list = prev;
+                        self.memory.reindex();
+                        self.rejudge_after_memory(None);
+                    }
+                }
+                31 if s.actions % 25 == 0 && !self.memory.list.is_empty() => {
+                    let i = (s.next() % self.memory.list.len() as u64) as usize;
+                    self.memory.remove(i);
+                    self.rejudge_after_memory(None);
+                }
                 _ => {}
             }
         }
         let elapsed = s.start.elapsed().as_secs();
         if s.last_log.elapsed().as_secs() >= 10 || s.frame == 1 {
             s.last_log = Instant::now();
-            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={} covers={} clients={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len(), self.covers.list.len(), self.clients.list.len());
+            let _ = writeln!(s.log, "t={elapsed}s frame={} actions={} rss_kb={} toasts={} overrides={} covers={} clients={} memory={} undo={}", s.frame, s.actions, rss_kb(), self.toasts.len(), self.overrides.map.len(), self.covers.list.len(), self.clients.list.len(), self.memory.list.len(), self.ui_learn.undo.len());
             let _ = s.log.flush();
         }
         if elapsed >= s.secs {

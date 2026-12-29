@@ -11,6 +11,7 @@ mod docx;
 mod export;
 mod fonts;
 mod import;
+mod memory;
 mod model;
 mod rules;
 mod sales;

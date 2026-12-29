@@ -48,11 +48,18 @@ pub struct Config {
     pub dark: bool,
     pub split_export: bool,
     pub font_path: Option<PathBuf>,
+    /// remember item names when an invoice is moved to 可扣 / 不能扣
+    #[serde(default = "yes")]
+    pub learn: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { subject: String::new(), last_dir: None, window_size: None, window_maximized: false, zoom: 1.0, renderer: None, dark: false, split_export: false, font_path: None }
+        Config { subject: String::new(), last_dir: None, window_size: None, window_maximized: false, zoom: 1.0, renderer: None, dark: false, split_export: false, font_path: None, learn: true }
     }
 }
 
