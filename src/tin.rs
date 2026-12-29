@@ -30,11 +30,14 @@ pub fn checksum_ok(s: &str) -> bool {
 
 /// A buyer number that means "no 統編" (B2C): empty, all zeros, or not 8 digits.
 pub fn is_b2c_buyer(s: &str) -> bool {
+    // only an all-zero 統編 is a consumer (B2C); a blank or odd one is not, and is listed in 檢核
     let t = s.trim();
-    if t.is_empty() || t.bytes().all(|b| b == b'0') {
-        return true;
-    }
-    !is_8_digits(t)
+    !t.is_empty() && t.bytes().all(|b| b == b'0')
+}
+
+/// A buyer 統編 that is neither a consumer's zeros nor 8 digits (blank included).
+pub fn odd_buyer(s: &str) -> bool {
+    !is_b2c_buyer(s) && !is_8_digits(s.trim())
 }
 
 #[cfg(test)]
@@ -47,7 +50,11 @@ mod tests {
         assert!(!checksum_ok("12345678"));
         assert!(!checksum_ok("1234567"));
         assert!(is_b2c_buyer("0000000000"));
-        assert!(is_b2c_buyer(""));
+        assert!(!is_b2c_buyer(""));
+        assert!(!is_b2c_buyer("   "));
+        assert!(!is_b2c_buyer("1234"));
+        assert!(odd_buyer("") && odd_buyer("1234") && odd_buyer("A2345678"));
+        assert!(!odd_buyer("0000000000") && !odd_buyer("04595257"));
         assert!(is_b2c_buyer("00000000"));
         assert!(!is_b2c_buyer("04595257"));
     }

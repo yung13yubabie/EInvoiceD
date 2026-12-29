@@ -192,22 +192,50 @@ fn block(e: &CoverEntry, c: Option<&Client>) -> (String, Option<String>) {
     }
     let left = table(&lw, &[row_h], &lrows, 6);
     let rw = [2.3, 1.1, 2.35, 2.1, 2.35];
+    let (pz, pzn) = (e.in_yes.zero + e.in_no.zero, e.in_yes.zero_count + e.in_no.zero_count);
+    let (pe, pen) = (e.in_yes.exempt + e.in_no.exempt, e.in_yes.exempt_count + e.in_no.exempt_count);
+    let extra = [e.has_sales && e.sales.zero_count > 0, e.has_sales && e.sales.exempt_count > 0, e.has_purchase && pzn > 0, e.has_purchase && pen > 0];
+    // the rows share the 3.7 cm box, so more rows are lower, with type that still fits
+    let rh = (3.7 / (4 + extra.iter().filter(|x| **x).count()) as f64).min(0.62);
+    let rpt = ((rh / 0.03528 - 1.0) / 1.25).min(10.0).floor().max(6.0);
     let amt = |label: &str, show: bool, s: &crate::cover::Sums| -> Vec<Cell> {
-        let mut v = vec![cell(label, 10.0, false, "center")];
+        let mut v = vec![cell(label, fit_pt(label, rw[0] - 0.15, rpt, 6.0), false, "center")];
         let vals = if show { vec![s.count.to_string(), fmt_money(s.untaxed), fmt_money(s.tax), fmt_money(s.total)] } else { vec![String::new(); 4] };
         for (k, t) in vals.into_iter().enumerate() {
-            let pt = fit_pt(&t, rw[k + 1] - 0.15, 10.0, 7.0);
+            let pt = fit_pt(&t, rw[k + 1] - 0.15, rpt, 6.0);
             v.push(cell(t, pt, false, "right"));
         }
         v
     };
-    let rrows = vec![
-        vec![cell("", 10.0, true, "center"), cell("張數", 10.0, true, "center"), cell("未稅", 10.0, true, "center"), cell("稅額", 10.0, true, "center"), cell("含稅", 10.0, true, "center")],
-        amt("銷項", e.has_sales, &e.sales),
-        amt("進項可扣", e.has_purchase, &e.in_yes),
-        amt("進項不可扣", e.has_purchase, &e.in_no),
+    // 零稅率 and 免稅 rows only when there are any: count, the amount under 未稅 and 含稅, no 稅額
+    let part = |label: &str, n: usize, v: i64| -> Vec<Cell> {
+        let vals = [n.to_string(), fmt_money(v), "—".to_string(), fmt_money(v)];
+        let mut row = vec![cell(label, fit_pt(label, rw[0] - 0.15, rpt, 6.0), false, "center")];
+        for (k, t) in vals.into_iter().enumerate() {
+            let pt = fit_pt(&t, rw[k + 1] - 0.15, rpt, 6.0);
+            row.push(cell(t, pt, false, "right"));
+        }
+        row
+    };
+    let mut rrows = vec![
+        ["", "張數", "未稅", "稅額", "含稅"].iter().map(|h| cell(*h, rpt, true, "center")).collect(),
+        amt(if e.sales.zero_count + e.sales.exempt_count > 0 { "銷項應稅" } else { "銷項" }, e.has_sales, &e.sales),
     ];
-    let right = table(&rw, &[0.62], &rrows, 6);
+    if extra[0] {
+        rrows.push(part("銷項零稅率", e.sales.zero_count, e.sales.zero));
+    }
+    if extra[1] {
+        rrows.push(part("銷項免稅", e.sales.exempt_count, e.sales.exempt));
+    }
+    rrows.push(amt("進項可扣", e.has_purchase, &e.in_yes));
+    rrows.push(amt("進項不可扣", e.has_purchase, &e.in_no));
+    if extra[2] {
+        rrows.push(part("進項零稅率", pzn, pz));
+    }
+    if extra[3] {
+        rrows.push(part("進項免稅", pen, pe));
+    }
+    let right = table(&rw, &[rh], &rrows, 6);
     // outer two-column layout table without borders
     let (lwid, rwid) = (7.8, 10.6);
     x.push_str(&format!(
@@ -348,6 +376,47 @@ mod tests {
             assert!(!doc.contains("申報"));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zero_and_exempt_rows_only_when_there_are_any() {
+        use crate::cover::Sums;
+        let dir = std::env::temp_dir().join(format!("eid-docx-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |p: &Path| {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+            let mut doc = String::new();
+            std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut doc).unwrap();
+            doc
+        };
+        let plain = CoverEntry { has_purchase: true, sales: Sums { count: 3, untaxed: 1000, tax: 50, total: 1050, ..Default::default() }, ..entry("99990002") };
+        let p = dir.join("plain.docx");
+        write_covers(&p, &[plain.clone()], &Clients::default()).unwrap();
+        let d = read(&p);
+        assert!(d.contains(">銷項<") && !d.contains("零稅率") && !d.contains("免稅"));
+        let mut both = plain;
+        both.sales.zero_count = 1;
+        both.sales.zero = 9000;
+        both.sales.exempt_count = 2;
+        both.sales.exempt = 476;
+        both.in_no.exempt_count = 1;
+        both.in_no.exempt = 300;
+        let p = dir.join("both.docx");
+        write_covers(&p, &[both], &Clients::default()).unwrap();
+        let d = read(&p);
+        for t in ["銷項應稅", "銷項零稅率", "9,000", "銷項免稅", "476", "進項免稅", ">300<"] {
+            assert!(d.contains(t), "{t}");
+        }
+        assert!(!d.contains("進項零稅率"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn covers_saved_before_v090_still_load() {
+        // a v0.8.0 entry: Sums without the 零稅率 / 免稅 fields
+        let old = r#"{"list":[{"id":"99990002","period":[115,9],"has_sales":true,"sales":{"count":3,"untaxed":1000,"tax":50,"total":1050},"in_yes":{"count":1,"untaxed":10,"tax":0,"total":10}}]}"#;
+        let c: crate::cover::Covers = serde_json::from_str(old).unwrap();
+        assert_eq!((c.list[0].sales.count, c.list[0].sales.untaxed, c.list[0].sales.zero_count, c.list[0].sales.exempt), (3, 1000, 0, 0));
     }
 
     #[test]

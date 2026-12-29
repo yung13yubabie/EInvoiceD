@@ -38,23 +38,15 @@ pub fn log_error(msg: &str) {
 fn run(renderer: &str, files: Vec<PathBuf>, via_fallback: bool) -> Result<(), String> {
     let saved = config::Config::load();
     let size = saved.window_size.filter(|[w, h]| *w >= 640.0 && *h >= 400.0 && *w < 10000.0 && *h < 10000.0).unwrap_or([1320.0, 840.0]);
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title(config::APP_NAME)
-        .with_inner_size(size)
-        .with_min_inner_size([760.0, 480.0])
-        .with_maximized(saved.window_maximized)
-        .with_drag_and_drop(true);
+    let mut viewport =
+        eframe::egui::ViewportBuilder::default().with_title(config::APP_NAME).with_inner_size(size).with_min_inner_size([760.0, 480.0]).with_maximized(saved.window_maximized).with_drag_and_drop(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: if renderer == "wgpu" { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow },
-        ..Default::default()
-    };
+    let options = eframe::NativeOptions { viewport, renderer: if renderer == "wgpu" { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow }, ..Default::default() };
     let name = renderer.to_string();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native(config::APP_NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, files, name, via_fallback)))))
+        eframe::run_native(config::APP_NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, files, name, via_fallback)))))
     }));
     match result {
         Ok(Ok(())) => Ok(()),

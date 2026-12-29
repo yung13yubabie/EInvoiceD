@@ -14,7 +14,6 @@ pub struct ClientsUi {
 #[derive(Default)]
 pub struct CoversUi {
     pub(super) confirm_manual: bool,
-    pub(super) confirm_delete: Option<usize>,
     pub(super) all_year: String,
     pub(super) all_months: String,
     /// the client picked in the list; its page shows in the preview
@@ -25,8 +24,12 @@ pub struct CoversUi {
     pub(super) missing_ask: bool,
     /// scroll the paper to the picked client on the next frame
     pub(super) scroll_paper: bool,
+    /// clients ticked for deleting several at once
+    pub(super) ticked: std::collections::BTreeSet<usize>,
+    /// the last move or delete, so 復原 can reverse that one step; any other change to the list
+    /// (typing on the paper, 加入封面, 全部套用) clears it
+    pub(super) undo: Option<super::covers::CoverUndo>,
 }
-
 
 impl App {
     /// When the uploaded data names a client the list doesn't have, add it from the data.
@@ -70,7 +73,7 @@ impl App {
         ui.add_space(6.0);
         let mut start_edit: Option<(Option<usize>, Client)> = None;
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.ui_clients.search).hint_text(format!("{} 統編、簡稱、代號、名稱", ic::MAGNIFYING_GLASS)).desired_width(240.0));
+            ui.add(egui::TextEdit::singleline(&mut self.ui_clients.search).id_salt("c_search").hint_text(format!("{} 統編、簡稱、代號、名稱", ic::MAGNIFYING_GLASS)).desired_width(240.0));
             if style::primary(ui, &format!("{} 新增客戶", ic::PLUS)).clicked() {
                 let id = self.subject();
                 let id = if crate::tin::is_8_digits(&id) && self.clients.get(&id).is_none() { id } else { String::new() };
@@ -142,7 +145,9 @@ impl App {
             self.ui_clients.edit = Some((i, c));
             self.ui_clients.confirm_delete = false;
         }
-        let Some((idx, mut c)) = self.ui_clients.edit.take() else { return };
+        let Some((idx, mut c)) = self.ui_clients.edit.take() else {
+            return;
+        };
         ui.separator();
         ui.label(RichText::new(if idx.is_some() { "編輯客戶" } else { "新增客戶" }).size(16.0).strong());
         let db_name = self.db.as_ref().and_then(|d| d.get(c.id.trim())).map(|e| e.name.to_string());

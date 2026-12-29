@@ -54,6 +54,8 @@ pub struct Config {
     /// remember item names when an invoice is moved to 可扣 / 不可扣
     #[serde(default = "yes")]
     pub learn: bool,
+    /// 進項 金額統計: 0 closed (one line), 1 課稅別, 2 成本／費用
+    pub money_view: u8,
 }
 
 fn yes() -> bool {
@@ -62,7 +64,20 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { subject: String::new(), last_dir: None, window_size: None, window_maximized: false, zoom: 1.0, renderer: None, dark: false, also_combined: false, reduce_motion: false, font_path: None, learn: true }
+        Config {
+            subject: String::new(),
+            last_dir: None,
+            window_size: None,
+            window_maximized: false,
+            zoom: 1.0,
+            renderer: None,
+            dark: false,
+            also_combined: false,
+            reduce_motion: false,
+            font_path: None,
+            learn: true,
+            money_view: 0,
+        }
     }
 }
 
@@ -79,3 +94,7 @@ impl Config {
         }
     }
 }
+
+/// Tests that point EID_DATA_DIR somewhere hold this, so two of them never share a folder.
+#[cfg(test)]
+pub static TEST_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

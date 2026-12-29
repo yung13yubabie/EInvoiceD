@@ -4,7 +4,7 @@
 //! Icons are Phosphor (MIT licence), embedded through the `egui-phosphor` crate.
 
 use crate::classify::Cat;
-use eframe::egui::{self, emath, Align2, Color32, CornerRadius, Id, Pos2, Response, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Pos2, Response, RichText, Sense, Stroke, Ui, Vec2, emath};
 use std::time::{Duration, Instant};
 
 pub use egui_phosphor::regular as ic;
@@ -111,6 +111,12 @@ pub fn nav_item(ui: &mut Ui, selected: bool, icon: &str, label: &str, badge: Opt
     let dark = is_dark(ui);
     let acc = accent(dark);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    // named for screen readers (and the window tests), with its count when it has one
+    let name = match &badge {
+        Some(b) => format!("{label}（{b}）"),
+        None => label.to_string(),
+    };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, &name));
     let painter = ui.painter_at(rect);
     let bg = if selected {
         acc.gamma_multiply(if dark { 0.22 } else { 0.13 })
@@ -164,6 +170,8 @@ pub fn tile(ui: &mut Ui, width: f32, caption: &str, value: &str, sub: &str, colo
         .response;
     if sel.is_some() {
         let r = ui.interact(r.rect, ui.scope_id().with(("tile", caption)), Sense::click());
+        let name = format!("{caption} {value}");
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel.unwrap_or(false), &name));
         return r.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     r
@@ -240,11 +248,8 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>) {
         let a = tin.min(tout);
         let slide = (1.0 - tin) * 18.0;
         // a fixed id per slot: egui keeps area state per id for the whole session
-        let area = egui::Area::new(Id::unique(("eid-toast-slot", i)))
-            .order(egui::Order::Foreground)
-            .pivot(Align2::RIGHT_BOTTOM)
-            .fixed_pos(Pos2::new(screen.right() - 16.0, y + slide))
-            .interactable(true);
+        let area =
+            egui::Area::new(Id::unique(("eid-toast-slot", i))).order(egui::Order::Foreground).pivot(Align2::RIGHT_BOTTOM).fixed_pos(Pos2::new(screen.right() - 16.0, y + slide)).interactable(true);
         let r = area.show(ctx, |ui| {
             ui.multiply_opacity(a);
             let v = ui.visuals().clone();
@@ -278,4 +283,11 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>) {
     if let Some(next) = toasts.iter().map(|t| t.life().saturating_sub(t.born.elapsed()).saturating_sub(Duration::from_millis(350))).min() {
         ctx.request_repaint_after(next);
     }
+}
+
+/// Gives an icon-only button a spoken name (screen readers, and the window tests find it by it).
+pub fn named(r: Response, name: &str) -> Response {
+    let enabled = r.enabled();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    r
 }

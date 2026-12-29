@@ -78,7 +78,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let rep = sales::report(&ds, &subj);
                 for (per, t) in &rep.periods {
                     for (lab, x) in [("一般", &t.b2b), ("B2C", &t.b2c), ("小計", &t.all)] {
-                        println!("  {} {lab}: {} 張 未稅 {} 稅 {} 含稅 {}", period_label(*per), x.count, fmt_money(x.sales()), fmt_money(x.tax), fmt_money(x.total));
+                        println!(
+                            "  {} {lab}: {} 張 應稅未稅 {} 稅 {} 應稅含稅 {} 零稅率 {} 張 {} 免稅 {} 張 {} 全部合計 {}",
+                            period_label(*per),
+                            x.count,
+                            fmt_money(x.untaxed),
+                            fmt_money(x.tax),
+                            fmt_money(x.total),
+                            x.zero_count,
+                            fmt_money(x.zero_rated),
+                            x.exempt_count,
+                            fmt_money(x.exempt),
+                            fmt_money(x.grand())
+                        );
                     }
                 }
                 println!("  不計入 {}（作廢 {}）", rep.excluded, rep.voided);
@@ -109,7 +121,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     for (subj, (s, p)) in &covers {
         let e = crate::cover::build_entry(subj, s.as_ref().map(|(d, r)| (d, r)), p.as_ref().map(|(d, c)| (d, c.as_slice())));
         if let Some(e) = e {
-            let f = |x: &crate::cover::Sums| format!("{} 張 未稅 {} 稅 {} 含稅 {}", x.count, fmt_money(x.untaxed), fmt_money(x.tax), fmt_money(x.total));
+            let f = |x: &crate::cover::Sums| {
+                let mut s = format!("{} 張 未稅 {} 稅 {} 含稅 {}", x.count, fmt_money(x.untaxed), fmt_money(x.tax), fmt_money(x.total));
+                if x.zero_count > 0 {
+                    s.push_str(&format!(" 零稅率 {} 張 {}", x.zero_count, fmt_money(x.zero)));
+                }
+                if x.exempt_count > 0 {
+                    s.push_str(&format!(" 免稅 {} 張 {}", x.exempt_count, fmt_money(x.exempt)));
+                }
+                s
+            };
             println!("== 封面 {subj} {}", period_label(e.period));
             if e.has_sales {
                 println!("  銷項 {}（作廢 {}）", f(&e.sales), e.sales_voided);

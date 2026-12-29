@@ -27,6 +27,14 @@ impl ColFilters {
     pub fn active(&self, col: &str) -> bool {
         self.keep.contains_key(col)
     }
+    /// Some column is filtered (a sort alone is not a filter).
+    pub fn filtering(&self) -> bool {
+        !self.keep.is_empty()
+    }
+    /// For a column that holds several values per row (品名): the row stays when any value is kept.
+    pub fn keeps_any<'a>(&self, col: &str, mut vals: impl Iterator<Item = &'a str>) -> bool {
+        !self.active(col) || vals.any(|v| self.keeps(col, v))
+    }
     pub fn any(&self) -> bool {
         !self.keep.is_empty() || self.sort.is_some()
     }
@@ -211,4 +219,14 @@ mod tests {
         assert_eq!(reason_kind("第 1 項「選物鏡框」沒有對到規則，查賣方：行業 471200 百貨公司"), "第 # 項「…」沒有對到規則，查賣方：行業 # 百貨公司");
         assert_eq!(reason_kind("品名有「停車」：停車費"), "品名有「…」：停車費");
     }
+}
+
+/// Every 品名 in a set of invoices, each counted once per invoice that has it.
+pub fn item_names<'a>(invoices: impl Iterator<Item = &'a crate::model::Invoice>) -> Vec<(String, usize)> {
+    count(invoices.flat_map(|v| {
+        let mut n: Vec<String> = v.lines.iter().map(|x| x.name.clone()).collect();
+        n.sort();
+        n.dedup();
+        n
+    }))
 }

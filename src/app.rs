@@ -25,6 +25,9 @@ mod covers;
 mod learn;
 #[cfg(feature = "soak")]
 mod soak;
+mod taxview;
+#[cfg(test)]
+mod ui_tests;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Override {
@@ -60,6 +63,8 @@ struct Loaded {
     fps: Vec<String>,
     sales: Option<SalesReport>,
     judges: Vec<Judge>,
+    /// 進項: each invoice's 應稅 / 零稅率 / 免稅 amounts
+    amts: Vec<sales::SalesCalc>,
 }
 
 /// Rule result plus any manual move, cached until something changes.
@@ -151,6 +156,12 @@ pub struct App {
     auto_next: bool,
     last_idx: Vec<usize>,
     s_search: String,
+    /// the 銷項 / 進項 lists show only invoices with this part (pressed on the summary card)
+    s_part: Option<taxview::Part>,
+    p_part: Option<taxview::Part>,
+    /// the 銷項 invoice shown in the detail pane
+    s_selected: Option<usize>,
+    s_scroll: bool,
     selected: Option<usize>,
     ticked: HashSet<usize>,
     /// the last batch change of 性質, so one press takes the whole batch back
@@ -213,17 +224,17 @@ fn bundled_bizdb() -> Option<PathBuf> {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, renderer: String, via_fallback: bool) -> App {
+    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>, renderer: String, via_fallback: bool) -> App {
         let mut cfg = Config::load();
         if via_fallback {
             cfg.renderer = Some(renderer);
             cfg.save();
         }
-        let font_missing = crate::fonts::install(&cc.egui_ctx, cfg.font_path.as_deref()).is_none();
-        style::apply(&cc.egui_ctx, cfg.dark);
-        style::set_motion(&cc.egui_ctx, !cfg.reduce_motion);
+        let font_missing = crate::fonts::install(&ctx, cfg.font_path.as_deref()).is_none();
+        style::apply(&ctx, cfg.dark);
+        style::set_motion(&ctx, !cfg.reduce_motion);
         if (cfg.zoom - 1.0).abs() > 0.01 && cfg.zoom > 0.3 {
-            cc.egui_ctx.set_zoom_factor(cfg.zoom);
+            ctx.set_zoom_factor(cfg.zoom);
         }
         let (rules, rules_warn) = Rules::load();
         let (overrides, overrides_warn) = Overrides::load();
@@ -261,6 +272,10 @@ impl App {
             auto_next: true,
             last_idx: Vec::new(),
             s_search: String::new(),
+            s_part: None,
+            p_part: None,
+            s_selected: None,
+            s_scroll: false,
             selected: None,
             ticked: HashSet::new(),
             nature_undo: None,
@@ -374,6 +389,7 @@ impl App {
                 Kind::Sales => l.sales = Some(sales::report(&l.ds, &subject)),
                 Kind::Purchase => l.judges = l.ds.invoices.iter().map(|v| classify::judge_with(v, &subject, db.as_deref(), &self.rules, Some(&self.memory))).collect(),
             }
+            l.amts = if l.ds.kind == Kind::Purchase { l.ds.invoices.iter().map(sales::purchase_amounts).collect() } else { Vec::new() };
         }
         self.refresh_finals();
     }
@@ -432,6 +448,7 @@ impl App {
                     self.sales_ds = None;
                     self.purchase_ds = None;
                     self.mixed_raw = None;
+                    self.s_selected = None;
                     self.selected = None;
                     self.ticked.clear();
                     subj = detected.clone();
@@ -482,7 +499,7 @@ impl App {
                 (ds, msg, false)
             }
         };
-        *slot = Some(Loaded { ds: merged, issues: vec![], fps: vec![], sales: None, judges: vec![] });
+        *slot = Some(Loaded { ds: merged, issues: vec![], fps: vec![], sales: None, judges: vec![], amts: vec![] });
         if warn {
             self.warn(msg)
         } else {
@@ -491,12 +508,16 @@ impl App {
         if kind == Kind::Purchase {
             self.selected = None;
             self.ticked.clear();
+        } else {
+            self.s_selected = None;
         }
     }
 
     /// After the 主體 is changed by hand, a mixed file is split again by the new 統編.
     fn resplit_mixed(&mut self) {
-        let Some(raw) = self.mixed_raw.clone() else { return };
+        let Some(raw) = self.mixed_raw.clone() else {
+            return;
+        };
         let subj = self.subject();
         let parts = import::split_mixed(raw, &subj);
         if parts.len() < 2 {
@@ -561,7 +582,9 @@ impl App {
         let subject = self.subject();
         let mut prev = Vec::with_capacity(ids.len());
         for &i in ids {
-            let (Some(v), Some(j)) = (l.ds.invoices.get(i), l.judges.get(i)) else { continue };
+            let (Some(v), Some(j)) = (l.ds.invoices.get(i), l.judges.get(i)) else {
+                continue;
+            };
             let key = Overrides::key(&subject, &v.number);
             prev.push((key.clone(), self.overrides.map.get(&key).cloned()));
             let o = self.overrides.map.entry(key.clone()).or_default();
@@ -577,7 +600,9 @@ impl App {
     }
 
     fn undo_nature_batch(&mut self) {
-        let Some((label, prev)) = self.nature_undo.take() else { return };
+        let Some((label, prev)) = self.nature_undo.take() else {
+            return;
+        };
         for (key, o) in prev {
             match o {
                 Some(o) => {
@@ -674,12 +699,8 @@ impl App {
             }
             Some(only) => {
                 let l = self.purchase_ds.as_ref().unwrap();
-                let finals: Vec<export::Final> = l
-                    .judges
-                    .iter()
-                    .zip(&self.finals)
-                    .map(|(j, f)| export::Final { judge: j, cat: f.cat, nature: f.nature, moved: f.moved, note: f.note.clone() })
-                    .collect();
+                let finals: Vec<export::Final> =
+                    l.judges.iter().zip(&self.finals).map(|(j, f)| export::Final { judge: j, cat: f.cat, nature: f.nature, moved: f.moved, note: f.note.clone() }).collect();
                 export::export_purchases(tmp, &l.ds, &finals, &subject, only)
             }
         })?;
@@ -691,7 +712,9 @@ impl App {
             self.warn("還沒有匯入發票檔");
             return;
         }
-        let Some(dir) = self.pick_out_dir() else { return };
+        let Some(dir) = self.pick_out_dir() else {
+            return;
+        };
         self.cfg.last_dir = Some(dir.clone());
         self.cfg.save();
         match self.export_to(&dir, true) {
@@ -739,7 +762,9 @@ impl App {
     /// After an export: the files written and a button to open the folder.
     fn export_done_dialog(&mut self, ctx: &egui::Context) {
         let out = self.purchase_ds.as_ref().map(|l| l.judges.iter().filter(|j| !j.included).count()).unwrap_or(0);
-        let Some((dir, paths, _)) = &self.exported else { return };
+        let Some((dir, paths, _)) = &self.exported else {
+            return;
+        };
         let mut close = false;
         let mut open = false;
         let modal = egui::Modal::new(egui::Id::NULL.with("export_done")).show(ctx, |ui| {
@@ -870,10 +895,15 @@ impl App {
                     if ui.button("取消").clicked() {
                         self.confirm_clear = None;
                     }
-                    if ui.button(RichText::new(format!("{} 確定清除", ic::TRASH)).color(ui.visuals().error_fg_color)).on_hover_text("清掉已匯入的發票，要再匯入一次才會回來（手動調整、記住的品名、檢核確認都會保留）").clicked() {
+                    if ui
+                        .button(RichText::new(format!("{} 確定清除", ic::TRASH)).color(ui.visuals().error_fg_color))
+                        .on_hover_text("清掉已匯入的發票，要再匯入一次才會回來（手動調整、記住的品名、檢核確認都會保留）")
+                        .clicked()
+                    {
                         self.sales_ds = None;
                         self.purchase_ds = None;
                         self.mixed_raw = None;
+                        self.s_selected = None;
                         self.finals.clear();
                         self.selected = None;
                         self.ticked.clear();
@@ -886,7 +916,11 @@ impl App {
                 } else if loaded && ui.button(format!("{} 清除", ic::TRASH)).on_hover_text("清掉已匯入的發票（會先問一次）").clicked() {
                     self.confirm_clear = Some(Instant::now());
                 }
-                if ui.add_enabled(loaded, egui::Button::new(format!("{} 匯出 Excel", ic::FILE_XLS))).on_hover_text("Ctrl+E　銷項一個檔，進項分可扣、不可扣、人工判斷三個檔，檔名用原檔名加狀態").clicked() {
+                if ui
+                    .add_enabled(loaded, egui::Button::new(format!("{} 匯出 Excel", ic::FILE_XLS)))
+                    .on_hover_text("Ctrl+E　銷項一個檔，進項分可扣、不可扣、人工判斷三個檔，檔名用原檔名加狀態")
+                    .clicked()
+                {
                     self.export();
                 }
                 if style::primary(ui, &format!("{} 匯入發票檔", ic::FILE_ARROW_DOWN)).on_hover_text("Ctrl+O　也可以把 xlsx 直接拖進視窗").clicked() {
@@ -912,58 +946,9 @@ impl App {
         };
         let rep = l.sales.as_ref().unwrap();
         ui.label(
-            RichText::new(format!(
-                "{}　共 {} 張，計入 {} 張，不計入 {} 張（作廢 {} 張）",
-                l.ds.file_name,
-                l.ds.invoices.len(),
-                l.ds.invoices.len() - rep.excluded,
-                rep.excluded,
-                rep.voided
-            ))
-            .weak(),
+            RichText::new(format!("{}　共 {} 張，計入 {} 張，不計入 {} 張（作廢 {} 張）", l.ds.file_name, l.ds.invoices.len(), l.ds.invoices.len() - rep.excluded, rep.excluded, rep.voided)).weak(),
         );
         ui.add_space(6.0);
-        let a = &rep.all;
-        // four across when they fit, else they wrap to a second row instead of running off the edge
-        let w = ((ui.available_width() - 3.0 * 8.0 - 8.0) / 4.0).clamp(120.0, 260.0);
-        ui.horizontal_wrapped(|ui| {
-            style::tile(ui, w, "銷售額（未稅）", &fmt_money(a.all.sales()), &format!("一般 {}　B2C {}", fmt_money(a.b2b.sales()), fmt_money(a.b2c.sales())), None, None);
-            style::tile(ui, w, "稅額", &fmt_money(a.all.tax), &format!("一般 {}　B2C {}", fmt_money(a.b2b.tax), fmt_money(a.b2c.tax)), None, None);
-            style::tile(ui, w, "含稅合計", &fmt_money(a.all.total), "", None, None);
-            style::tile(ui, w, "計入張數", &a.all.count.to_string(), &format!("一般 {}　B2C {}", a.b2b.count, a.b2c.count), None, None);
-        });
-        ui.add_space(4.0);
-        ui.label(RichText::new("B2C（買方統編為 0）：含稅 ÷1.05 算未稅、÷1.05×0.05 算稅額，各自四捨五入；只計「開立已確認」。").size(12.0).weak());
-        ui.add_space(4.0);
-        let mut rows: Vec<(String, &Totals, bool)> = Vec::new();
-        for (p, t) in &rep.periods {
-            let lab = if p.0 == 0 { "日期不明".into() } else { period_label(*p) };
-            rows.push((format!("{lab}　一般統編"), &t.b2b, false));
-            rows.push((format!("{lab}　B2C"), &t.b2c, false));
-            rows.push((format!("{lab}　小計"), &t.all, true));
-        }
-        if rep.periods.len() > 1 {
-            rows.push(("全部合計".into(), &rep.all.all, true));
-        }
-        // a narrow window scrolls the summary sideways instead of cutting it off
-        egui::ScrollArea::horizontal().id_salt("sales_sum_scroll").show(ui, |ui| egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
-            egui::Grid::new("sales_sum").striped(true).num_columns(8).min_col_width(100.0).spacing([14.0, 5.0]).show(ui, |ui| {
-                ui.label("");
-                for h in ["張數", "應稅未稅", "零稅", "免稅", "銷售額合計", "稅額", "含稅合計"] {
-                    num_cell(ui, RichText::new(h).strong());
-                }
-                ui.end_row();
-                for (lab, t, bold) in &rows {
-                    let txt = |s: String| if *bold { RichText::new(s).strong() } else { RichText::new(s) };
-                    ui.label(txt(lab.clone()));
-                    for v in [t.count as i64, t.untaxed, t.zero_rated, t.exempt, t.sales(), t.tax, t.total] {
-                        num_cell(ui, txt(fmt_money(v)));
-                    }
-                    ui.end_row();
-                }
-            });
-        }));
-        ui.add_space(8.0);
         let kind_of = |i: usize| -> &'static str {
             let c = &rep.calcs[i];
             if !c.included {
@@ -974,6 +959,101 @@ impl App {
                 "一般"
             }
         };
+        let q = self.s_search.trim().to_string();
+        let cf = &self.scf;
+        let part = self.s_part;
+        // every filter but the part picked on the card: the card and the table above follow these,
+        // so a press on 零稅率 doesn't empty the other rows of the card
+        let base: Vec<usize> = (0..l.ds.invoices.len())
+            .filter(|&i| {
+                let (v, c) = (&l.ds.invoices[i], &rep.calcs[i]);
+                cf.keeps("計入", kind_of(i))
+                    && cf.keeps("日期", v.date.get(..10).unwrap_or(&v.date))
+                    && cf.keeps("買方名稱", &v.buyer_name)
+                    && cf.keeps("課稅別", if c.included { taxview::kind_label(c) } else { "—" })
+                    && cf.keeps_any("品名", v.lines.iter().map(|x| x.name.as_str()))
+                    && (!cf.active("備註") || cf.keeps("備註", &colfilter::reason_kind(&c.reason)))
+                    && (q.is_empty() || v.number.contains(&q) || v.buyer_id.contains(&q) || v.buyer_name.contains(&q) || v.lines.iter().any(|x| x.name.contains(&q)))
+            })
+            .collect();
+        let mut idx: Vec<usize> = base.iter().copied().filter(|&i| part.is_none_or(|p| rep.calcs[i].included && p.has(&rep.calcs[i]))).collect();
+        let filtering = cf.filtering() || !q.is_empty() || part.is_some();
+        let mut sum = taxview::Sum::default();
+        let mut periods: std::collections::BTreeMap<(i32, u32), sales::PeriodTotals> = Default::default();
+        for &i in &base {
+            let c = &rep.calcs[i];
+            if c.included {
+                sum.add(c);
+                let t = periods.entry(period_of(&l.ds.invoices[i].date).unwrap_or((0, 0))).or_default();
+                if c.b2c {
+                    t.b2c.add(c)
+                } else {
+                    t.b2b.add(c)
+                }
+                t.all.add(c);
+            }
+        }
+        let included_all = l.ds.invoices.len() - rep.excluded;
+        if filtering {
+            let mut what = cf.summary();
+            if !q.is_empty() {
+                what = if what.is_empty() { format!("搜尋：{q}") } else { format!("{what}　搜尋：{q}") };
+            }
+            if let Some(p) = part {
+                what = if what.is_empty() { format!("只看{}", p.label()) } else { format!("{what}　只看{}", p.label()) };
+            }
+            let counted = idx.iter().filter(|&&i| rep.calcs[i].included).count();
+            if filter_banner(ui, &format!("篩選中：上面的數字是列出的 {counted} 張（計入的共 {included_all} 張）"), &what) {
+                self.scf.clear();
+                self.s_search.clear();
+                self.s_part = None;
+            }
+        }
+        if let Some(p) = taxview::card(ui, "sales_card", &sum, self.s_part, filtering) {
+            self.s_part = p;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("B2C（買方統編全是 0）的應稅部分是含稅：÷1.05 算未稅、÷1.05×0.05 算稅額，各自四捨五入。買方統編空白或不是 8 碼的照檔案金額，列在檢核。只計「開立已確認」；免稅、零稅率整張另計，不拆稅。").size(12.0).weak());
+        ui.add_space(4.0);
+        let mut rows: Vec<(String, &Totals, bool)> = Vec::new();
+        let mut grand = sales::PeriodTotals::default();
+        for t in periods.values() {
+            for (a, b) in [(&mut grand.b2b, &t.b2b), (&mut grand.b2c, &t.b2c), (&mut grand.all, &t.all)] {
+                a.merge(b);
+            }
+        }
+        for (p, t) in &periods {
+            let lab = if p.0 == 0 { "日期不明".into() } else { period_label(*p) };
+            rows.push((format!("{lab}　一般統編"), &t.b2b, false));
+            rows.push((format!("{lab}　B2C"), &t.b2c, false));
+            rows.push((format!("{lab}　小計"), &t.all, true));
+        }
+        if periods.len() > 1 {
+            rows.push(("全部合計".into(), &grand.all, true));
+        }
+        // a narrow window scrolls the summary sideways instead of cutting it off
+        egui::ScrollArea::horizontal().id_salt("sales_sum_scroll").show(ui, |ui| {
+            egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
+                egui::Grid::new("sales_sum").striped(true).num_columns(8).min_col_width(100.0).spacing([14.0, 5.0]).show(ui, |ui| {
+                    ui.label("");
+                    for h in ["張數", "應稅未稅", "稅額", "應稅含稅", "零稅率", "免稅", "全部合計"] {
+                        num_cell(ui, RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for (lab, t, bold) in &rows {
+                        let txt = |s: String| {
+                            if *bold { RichText::new(s).strong() } else { RichText::new(s) }
+                        };
+                        ui.label(txt(lab.clone()));
+                        for v in [t.count as i64, t.untaxed, t.tax, t.total, t.zero_rated, t.exempt, t.grand()] {
+                            num_cell(ui, txt(fmt_money(v)));
+                        }
+                        ui.end_row();
+                    }
+                });
+            })
+        });
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let now = self.scf.only_one("計入").map(str::to_string);
             if ui.selectable_label(!self.scf.active("計入"), "全部").clicked() {
@@ -984,30 +1064,29 @@ impl App {
                     self.scf.set_only("計入", [lab.to_string()]);
                 }
             }
-            ui.add(egui::TextEdit::singleline(&mut self.s_search).hint_text(format!("{} 號碼、統編、名稱", ic::MAGNIFYING_GLASS)).desired_width(220.0));
-            if self.scf.any() && ui.small_button(format!("{} 清除篩選", ic::X)).clicked() {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.s_search).id_salt("s_search").hint_text(format!("{} 號碼、統編、名稱、品名", ic::MAGNIFYING_GLASS)).desired_width(240.0));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "搜尋銷項"));
+            if let Some(p) = self.s_part {
+                if ui.small_button(format!("只看{} {}", p.label(), ic::X)).on_hover_text("顯示全部課稅別").clicked() {
+                    self.s_part = None;
+                }
+            }
+            if (self.scf.any() || self.s_part.is_some() || !self.s_search.is_empty()) && ui.small_button(format!("{} 清除篩選", ic::X)).clicked() {
                 self.scf.clear();
+                self.s_part = None;
+                self.s_search.clear();
             }
         });
-        let q = self.s_search.trim().to_string();
-        let cf = &self.scf;
-        let mut idx: Vec<usize> = (0..l.ds.invoices.len())
-            .filter(|&i| {
-                let (v, c) = (&l.ds.invoices[i], &rep.calcs[i]);
-                cf.keeps("計入", kind_of(i))
-                    && cf.keeps("日期", v.date.get(..10).unwrap_or(&v.date))
-                    && cf.keeps("買方名稱", &v.buyer_name)
-                    && (!cf.active("備註") || cf.keeps("備註", &colfilter::reason_kind(&c.reason)))
-                    && (q.is_empty() || v.number.contains(&q) || v.buyer_id.contains(&q) || v.buyer_name.contains(&q))
-            })
-            .collect();
         if let Some((col, desc)) = self.scf.sort {
             idx.sort_by_cached_key(|&i| {
                 let (v, c) = (&l.ds.invoices[i], &rep.calcs[i]);
                 match col {
-                    "未稅" => (c.untaxed + c.zero_rated + c.exempt, String::new()),
+                    "應稅未稅" => (c.untaxed, String::new()),
                     "稅額" => (c.tax, String::new()),
-                    "含稅" => (c.total, String::new()),
+                    "零稅/免稅" => (c.zero_rated + c.exempt, String::new()),
+                    "合計" => (c.grand(), String::new()),
+                    "課稅別" => (0, taxview::kind_label(c).to_string()),
+                    "品名" => (0, v.lines.first().map(|x| x.name.clone()).unwrap_or_default()),
                     "日期" => (0, v.date.clone()),
                     "買方統編" => (0, v.buyer_id.clone()),
                     "買方名稱" => (0, v.buyer_name.clone()),
@@ -1021,34 +1100,71 @@ impl App {
             }
         }
         let n_all = l.ds.invoices.len();
+        // keys while nothing is being typed: ↑↓ move through the list, Esc closes the detail pane
+        if !idx.is_empty() && ui.ctx().memory(|m| m.focused().is_none()) {
+            let (down, up, esc) = ui.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::Escape)));
+            let pos = self.s_selected.and_then(|s| idx.iter().position(|&i| i == s));
+            if down || up {
+                let next = match pos {
+                    None => 0,
+                    Some(p) if down => (p + 1).min(idx.len() - 1),
+                    Some(p) => p.saturating_sub(1),
+                };
+                self.s_selected = Some(idx[next]);
+                self.s_scroll = true;
+            }
+            if esc {
+                self.s_selected = None;
+            }
+        }
+        let selected = self.s_selected;
+        let mut scroll_to = None;
+        if let (Some(s), true) = (selected, self.s_scroll) {
+            scroll_to = idx.iter().position(|&i| i == s);
+            self.s_scroll = false;
+        }
+        let mut click = None;
         let scf = &mut self.scf;
         let warn = ui.visuals().warn_fg_color;
-        TableBuilder::new(ui)
-            .id_salt("sales_table")
-            .striped(true)
-            .resizable(true)
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::auto().at_least(100.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::initial(220.0).clip(true))
-            .column(Column::auto().at_least(70.0))
-            .columns(Column::auto().at_least(90.0), 3)
-            .column(Column::remainder().clip(true))
-            .header(28.0, |mut h| {
+        // a narrow window (or the detail pane) scrolls the list sideways instead of hiding columns
+        egui::ScrollArea::horizontal().id_salt("sales_hscroll").show(ui, |ui| {
+            let mut tb = TableBuilder::new(ui)
+                .id_salt("sales_table_v9")
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::auto().at_least(100.0))
+                .column(Column::auto().at_least(90.0))
+                .column(Column::auto().at_least(90.0))
+                .column(Column::initial(200.0).clip(true))
+                .column(Column::initial(160.0).clip(true))
+                .column(Column::auto().at_least(70.0))
+                .column(Column::auto().at_least(70.0))
+                .columns(Column::auto().at_least(90.0), 4)
+                .column(Column::remainder().clip(true));
+            if let Some(r) = scroll_to {
+                tb = tb.scroll_to_row(r, Some(Align::Center));
+            }
+            tb.header(28.0, |mut h| {
+                let vals_item = || colfilter::item_names(l.ds.invoices.iter());
+                let vals_tax = || colfilter::count((0..n_all).map(|i| if rep.calcs[i].included { taxview::kind_label(&rep.calcs[i]) } else { "—" }.to_string()));
                 let vals_date = || colfilter::count_sorted((0..n_all).map(|i| l.ds.invoices[i].date.get(..10).unwrap_or(&l.ds.invoices[i].date).to_string()));
                 let vals_name = || colfilter::count((0..n_all).map(|i| l.ds.invoices[i].buyer_name.clone()));
                 let vals_kind = || colfilter::count((0..n_all).map(|i| kind_of(i).to_string()));
                 let vals_note = || colfilter::count((0..n_all).map(|i| colfilter::reason_kind(&rep.calcs[i].reason)));
-                let cols: [(&'static str, Option<&dyn Fn() -> Vec<(String, usize)>>); 9] = [
+                let cols: [(&'static str, Option<&dyn Fn() -> Vec<(String, usize)>>); 12] = [
                     ("發票號碼", None),
                     ("日期", Some(&vals_date)),
                     ("買方統編", None),
                     ("買方名稱", Some(&vals_name)),
+                    ("品名", Some(&vals_item)),
                     ("計入", Some(&vals_kind)),
-                    ("未稅", None),
+                    ("課稅別", Some(&vals_tax)),
+                    ("應稅未稅", None),
                     ("稅額", None),
-                    ("含稅", None),
+                    ("零稅/免稅", None),
+                    ("合計", None),
                     ("備註", Some(&vals_note)),
                 ];
                 for (c, v) in cols {
@@ -1059,6 +1175,7 @@ impl App {
                 body.rows(24.0, idx.len(), |mut row| {
                     let i = idx[row.index()];
                     let (v, c) = (&l.ds.invoices[i], &rep.calcs[i]);
+                    row.set_selected(selected == Some(i));
                     row.col(|ui| {
                         ui.monospace(&v.number);
                     });
@@ -1072,16 +1189,27 @@ impl App {
                         ui.label(&v.buyer_name);
                     });
                     row.col(|ui| {
+                        let first = v.lines.first().map(|x| x.name.as_str()).unwrap_or("");
+                        let t = if v.lines.len() > 1 { format!("{first}　等 {} 項", v.lines.len()) } else { first.to_string() };
+                        ui.add(egui::Label::new(t).truncate().selectable(false));
+                    });
+                    row.col(|ui| {
                         if c.included {
                             ui.label(if c.b2c { "B2C" } else { "一般" });
                         } else {
                             ui.label(RichText::new(format!("{} 不計入", ic::PROHIBIT)).color(warn));
                         }
                     });
-                    for x in [c.untaxed + c.zero_rated + c.exempt, c.tax, c.total] {
+                    row.col(|ui| {
+                        if c.included {
+                            ui.label(taxview::kind_label(c));
+                        }
+                    });
+                    for (k, x) in [c.untaxed, c.tax, c.zero_rated + c.exempt, c.grand()].into_iter().enumerate() {
                         row.col(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if c.included {
+                                // 零稅/免稅 stays blank when there is none, so the few that have it stand out
+                                if c.included && !(k == 2 && x == 0) {
                                     ui.label(fmt_money(x));
                                 }
                             });
@@ -1090,8 +1218,72 @@ impl App {
                     row.col(|ui| {
                         ui.label(RichText::new(&c.reason).weak());
                     });
+                    if row.response().clicked() {
+                        click = Some(i);
+                    }
                 });
             });
+        });
+        if let Some(i) = click {
+            self.s_selected = if self.s_selected == Some(i) { None } else { Some(i) };
+        }
+    }
+
+    /// The 銷項 invoice picked in the list: how it was counted, then the file's figures and every
+    /// item; items that match the 品名 filter or the search are marked.
+    fn sales_detail(&mut self, ui: &mut Ui, i: usize) {
+        let Some(l) = &self.sales_ds else { return };
+        let Some(rep) = l.sales.as_ref() else { return };
+        let (Some(v), Some(c)) = (l.ds.invoices.get(i), rep.calcs.get(i)) else {
+            return;
+        };
+        let mut close = false;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&v.number).size(17.0).strong().monospace());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = style::named(ui.button(ic::X).on_hover_text("關閉（Esc）"), "關閉明細").clicked();
+            });
+        });
+        ui.label(RichText::new("↑↓ 換張，Esc 關閉").size(12.0).weak());
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("sdetail").show(ui, |ui| {
+            egui::Frame::group(ui.style()).corner_radius(8.0).show(ui, |ui| {
+                if c.included {
+                    let who = if c.b2c {
+                        "B2C"
+                    } else if c.odd_buyer {
+                        "買方統編空白或不是 8 碼"
+                    } else {
+                        "一般統編"
+                    };
+                    ui.label(RichText::new(format!("計入　{who}　課稅別 {}", taxview::kind_label(c))).strong());
+                    egui::Grid::new("s_calc").num_columns(2).spacing([14.0, 2.0]).show(ui, |ui| {
+                        for (k, x) in [("應稅未稅", c.untaxed), ("稅額", c.tax), ("應稅含稅", c.total), ("零稅率", c.zero_rated), ("免稅", c.exempt), ("全部合計", c.grand())] {
+                            if (k == "零稅率" || k == "免稅") && x == 0 {
+                                continue;
+                            }
+                            ui.label(RichText::new(k).weak());
+                            num_cell_w(ui, RichText::new(fmt_money(x)), 90.0);
+                            ui.end_row();
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new(format!("{} 不計入", ic::PROHIBIT)).color(ui.visuals().warn_fg_color).strong());
+                }
+                if !c.reason.is_empty() {
+                    ui.label(RichText::new(&c.reason).weak());
+                }
+            });
+            ui.add_space(6.0);
+            let q = self.s_search.trim().to_string();
+            let cf = &self.scf;
+            let mark = |name: &str| (cf.active("品名") && cf.keeps("品名", name)) || (!q.is_empty() && name.contains(&q));
+            invoice_detail(ui, v, Kind::Sales, "sdet", &mark);
+        });
+        if close {
+            self.s_selected = None;
+        }
     }
 
     fn purchase_tab(&mut self, ui: &mut Ui) {
@@ -1126,18 +1318,65 @@ impl App {
             ui.label(RichText::new(format!("{} 還沒匯入統編資料庫：品名模糊時只能看賣方名稱，人工判斷會比較多。", ic::INFO)).color(ui.visuals().warn_fg_color));
         }
         ui.add_space(6.0);
+        // the figures follow the filters; each group of figures leaves out the filter it sets itself
+        // (the tiles leave out 判斷, the 課稅別 card the part picked on it, the 成本／費用 table 性質 and
+        // 判斷), so pressing one never empties the others
+        let q = self.p_search.trim().to_string();
+        let note_q = self.p_note.trim().to_string();
+        let mut clear_all = false;
+        let (base_tiles, base_money, base_nature, mut idx, filtering) = {
+            let cf = &self.pcf;
+            let keep = |i: usize, skip_cat: bool, skip_nat: bool, skip_part: bool| -> bool {
+                let (v, f, j) = (&l.ds.invoices[i], &self.finals[i], &l.judges[i]);
+                (skip_cat || cf.keeps("判斷", f.cat.label()))
+                    && (skip_nat || cf.keeps("性質", f.nature.label()))
+                    && cf.keeps("賣方", &v.seller_name)
+                    && cf.keeps("日期", v.date.get(..10).unwrap_or(&v.date))
+                    && cf.keeps_any("品名", v.lines.iter().map(|x| x.name.as_str()))
+                    && (!cf.active("備註") || cf.keeps("備註", &colfilter::reason_kind(&j.reason)))
+                    && cf.keeps("課稅別", taxview::kind_label(&l.amts[i]))
+                    && (skip_part || self.p_part.is_none_or(|p| p.has(&l.amts[i])))
+                    && (!self.p_moved_only || f.moved)
+                    && (!self.p_manual_line || j.lines.iter().any(|x| x.cat == Some(Cat::Manual)))
+                    // 備註 matches the invoice's reason or any item's reason (all words must appear)
+                    && (note_q.is_empty() || note_q.split_whitespace().all(|w| j.reason.contains(w) || j.lines.iter().any(|x| x.reason.contains(w)) || j.account.contains(w)))
+                    && (q.is_empty() || v.number.contains(&q) || v.seller_name.contains(&q) || v.seller_id.contains(&q) || v.lines.iter().any(|x| x.name.contains(&q)))
+            };
+            let pick = |a, b, c| -> Vec<usize> { included.iter().copied().filter(|&i| keep(i, a, b, c)).collect() };
+            let filtering = cf.filtering() || !q.is_empty() || !note_q.is_empty() || self.p_moved_only || self.p_manual_line || self.p_part.is_some();
+            (pick(true, false, false), pick(false, false, true), pick(true, true, false), pick(false, false, false), filtering)
+        };
+        if filtering {
+            let mut what = self.pcf.summary();
+            for (on, t) in [
+                (!q.is_empty(), format!("搜尋：{q}")),
+                (!note_q.is_empty(), format!("備註：{note_q}")),
+                (self.p_moved_only, "只看手動改過".to_string()),
+                (self.p_manual_line, "只看有人工品項".to_string()),
+                (self.p_part.is_some(), format!("只看{}", self.p_part.map(|p| p.label()).unwrap_or(""))),
+            ] {
+                if on {
+                    what = if what.is_empty() { t } else { format!("{what}　{t}") };
+                }
+            }
+            if filter_banner(ui, &format!("篩選中：上面的數字是列出的 {} 張（共 {} 張）", idx.len(), included.len()), &what) {
+                clear_all = true;
+            }
+        }
         let mut new_filter = None;
         let w = ((ui.available_width() - 3.0 * 8.0 - 8.0) / 4.0).clamp(120.0, 240.0);
         ui.horizontal_wrapped(|ui| {
-            let all_tax: i64 = included.iter().map(|&i| l.ds.invoices[i].tax).sum();
-            if style::tile(ui, w, "全部", &format!("{} 張", included.len()), &format!("稅額 {}", fmt_money(all_tax)), None, Some(!self.pcf.active("判斷"))).clicked() {
+            let all_tax: i64 = base_tiles.iter().map(|&i| l.ds.invoices[i].tax).sum();
+            if style::tile(ui, w, "全部", &format!("{} 張", base_tiles.len()), &format!("稅額 {}", fmt_money(all_tax)), None, Some(!self.pcf.active("判斷"))).clicked() {
                 new_filter = Some(None);
             }
             for c in Cat::ALL {
-                let ids: Vec<usize> = included.iter().copied().filter(|&i| self.finals[i].cat == c).collect();
+                let ids: Vec<usize> = base_tiles.iter().copied().filter(|&i| self.finals[i].cat == c).collect();
                 let tax: i64 = ids.iter().map(|&i| l.ds.invoices[i].tax).sum();
                 let cap = format!("{} {}", style::cat_icon(c), c.label());
-                if style::tile(ui, w, &cap, &format!("{} 張", ids.len()), &format!("稅額 {}", fmt_money(tax)), Some(style::cat_color(c, dark)), Some(self.pcf.only_one("判斷") == Some(c.label()))).clicked() {
+                if style::tile(ui, w, &cap, &format!("{} 張", ids.len()), &format!("稅額 {}", fmt_money(tax)), Some(style::cat_color(c, dark)), Some(self.pcf.only_one("判斷") == Some(c.label())))
+                    .clicked()
+                {
                     new_filter = Some(Some(c));
                 }
             }
@@ -1147,48 +1386,24 @@ impl App {
             Some(Some(c)) => self.pcf.set_only("判斷", [c.label().to_string()]),
             None => {}
         }
+        if clear_all {
+            // field by field: the dataset is still borrowed here
+            self.pcf.clear();
+            self.p_part = None;
+            self.p_search.clear();
+            self.p_note.clear();
+            self.p_moved_only = false;
+            self.p_manual_line = false;
+        }
         ui.add_space(4.0);
         // filters: search (號碼、賣方、品名), 備註, 性質, moved only, has a 人工 item
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.p_search).hint_text(format!("{} 號碼、賣方、品名", ic::MAGNIFYING_GLASS)).desired_width(190.0));
-            ui.add(egui::TextEdit::singleline(&mut self.p_note).hint_text(format!("{} 備註內容，例如 停車、餐飲", ic::NOTE)).desired_width(190.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.p_search).id_salt("p_search").hint_text(format!("{} 號碼、賣方、品名", ic::MAGNIFYING_GLASS)).desired_width(190.0));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "搜尋進項"));
+            ui.add(egui::TextEdit::singleline(&mut self.p_note).id_salt("p_note").hint_text(format!("{} 備註內容，例如 停車、餐飲", ic::NOTE)).desired_width(190.0));
             ui.checkbox(&mut self.p_moved_only, "只看手動改過");
             ui.checkbox(&mut self.p_manual_line, "只看有人工品項");
-            let any = !self.p_search.is_empty() || !self.p_note.is_empty() || self.p_moved_only || self.p_manual_line || self.pcf.any();
-            if any && ui.small_button(format!("{} 清除篩選", ic::X)).clicked() {
-                self.p_search.clear();
-                self.p_note.clear();
-                self.p_moved_only = false;
-                self.p_manual_line = false;
-                self.pcf.clear();
-            }
         });
-        let q = self.p_search.trim().to_string();
-        let note_q = self.p_note.trim().to_string();
-        let cf = &self.pcf;
-        let mut idx: Vec<usize> = included
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let (v, f) = (&l.ds.invoices[i], &self.finals[i]);
-                cf.keeps("判斷", f.cat.label())
-                    && cf.keeps("性質", f.nature.label())
-                    && cf.keeps("賣方", &v.seller_name)
-                    && cf.keeps("日期", v.date.get(..10).unwrap_or(&v.date))
-                    && (!cf.active("備註") || cf.keeps("備註", &colfilter::reason_kind(&l.judges[i].reason)))
-            })
-            .filter(|&i| !self.p_moved_only || self.finals[i].moved)
-            .filter(|&i| !self.p_manual_line || l.judges[i].lines.iter().any(|x| x.cat == Some(Cat::Manual)))
-            .filter(|&i| {
-                // 備註 matches the invoice's reason or any item's reason (all words must appear)
-                note_q.is_empty()
-                    || note_q.split_whitespace().all(|w| l.judges[i].reason.contains(w) || l.judges[i].lines.iter().any(|x| x.reason.contains(w)) || l.judges[i].account.contains(w))
-            })
-            .filter(|&i| {
-                let v = &l.ds.invoices[i];
-                q.is_empty() || v.number.contains(&q) || v.seller_name.contains(&q) || v.seller_id.contains(&q) || v.lines.iter().any(|x| x.name.contains(&q))
-            })
-            .collect();
         if let Some((col, desc)) = self.pcf.sort {
             let key = |i: usize| -> (i64, String) {
                 let (v, f) = (&l.ds.invoices[i], &self.finals[i]);
@@ -1210,8 +1425,88 @@ impl App {
             }
         }
         self.last_idx.clone_from(&idx);
+        // 金額: one line always (應稅未稅 by 成本 / 費用 / 固定資產, and 零稅率 / 免稅 when there are
+        // any); opened, one of two tables: 課稅別 or 成本／費用 by class. Closed by default, so the list
+        // keeps its room on a small screen.
+        let mut part_press = None;
+        let mut nature_press = None;
+        let mut whole = taxview::Sum::default();
+        let mut by_nature = [0i64; 3];
+        for &i in &base_money {
+            whole.add(&l.amts[i]);
+            by_nature[Nature::ALL.iter().position(|&n| n == self.finals[i].nature).unwrap_or(0)] += l.amts[i].untaxed;
+        }
+        let mut view = self.cfg.money_view;
+        ui.horizontal_wrapped(|ui| {
+            let open = view != 0;
+            let caret = if open { ic::CARET_DOWN } else { ic::CARET_RIGHT };
+            if style::named(
+                ui.add(egui::Button::new(RichText::new(format!("{caret} 金額統計")).strong()).frame(false)).on_hover_text(if open { "收起來" } else { "看課稅別、成本和費用的表" }),
+                "金額統計",
+            )
+            .clicked()
+            {
+                view = if open { 0 } else { 1 };
+            }
+            let weak = ui.visuals().weak_text_color();
+            let mut t = format!("應稅未稅 {}　", fmt_money(whole.t.untaxed));
+            for (k, n) in Nature::ALL.iter().enumerate() {
+                t.push_str(&format!("{} {}　", n.label(), fmt_money(by_nature[k])));
+            }
+            if whole.t.zero_count > 0 {
+                t.push_str(&format!("零稅率 {}　", fmt_money(whole.t.zero_rated)));
+            }
+            if whole.t.exempt_count > 0 {
+                t.push_str(&format!("免稅 {}　", fmt_money(whole.t.exempt)));
+            }
+            t.push_str(&format!("全部合計 {}", fmt_money(whole.t.grand())));
+            ui.label(RichText::new(t).color(weak));
+            if open {
+                ui.separator();
+                for (v, lab) in [(1, "課稅別"), (2, "成本／費用")] {
+                    if ui.selectable_label(view == v, lab).clicked() {
+                        view = v;
+                    }
+                }
+            }
+        });
+        if view != self.cfg.money_view {
+            self.cfg.money_view = view;
+            self.cfg.save();
+        }
+        if view != 0 {
+            if view == 1 {
+                part_press = taxview::card(ui, "purchase_card", &whole, self.p_part, filtering);
+            } else {
+                nature_press = nature_table(ui, &base_nature, &l.amts, &self.finals, &self.pcf, dark);
+            }
+        }
+        if let Some(p) = part_press {
+            self.p_part = p;
+        }
+        if let Some((n, c)) = nature_press {
+            match n {
+                Some(n) => self.pcf.set_only("性質", [n.label().to_string()]),
+                None => self.pcf.clear_col("性質"),
+            }
+            match c {
+                Some(c) => self.pcf.set_only("判斷", [c.label().to_string()]),
+                None => self.pcf.clear_col("判斷"),
+            }
+        }
         let fs = self.pcf.summary();
-        ui.add(egui::Label::new(RichText::new(if fs.is_empty() { format!("列出 {} 張　鍵盤：↑↓ 換張、空白鍵勾選、1 / 2 / 3 移動，全部快捷鍵按 F1", idx.len()) } else { format!("列出 {} 張　篩選：{fs}", idx.len()) }).size(12.0).weak()).truncate());
+        ui.add(
+            egui::Label::new(
+                RichText::new(if fs.is_empty() {
+                    format!("列出 {} 張　鍵盤：↑↓ 換張、空白鍵勾選、1 / 2 / 3 移動，全部快捷鍵按 F1", idx.len())
+                } else {
+                    format!("列出 {} 張　篩選：{fs}", idx.len())
+                })
+                .size(12.0)
+                .weak(),
+            )
+            .truncate(),
+        );
         if idx.is_empty() && !included.is_empty() {
             // filters or the search left nothing: say so and offer the way back
             let mut clear = false;
@@ -1223,11 +1518,7 @@ impl App {
                 clear = ui.button(format!("{} 清除篩選和搜尋", ic::X)).clicked();
             });
             if clear {
-                self.pcf.clear();
-                self.p_search.clear();
-                self.p_note.clear();
-                self.p_moved_only = false;
-                self.p_manual_line = false;
+                self.clear_purchase_filters();
             }
             return;
         }
@@ -1266,7 +1557,8 @@ impl App {
             if ui.checkbox(&mut self.cfg.learn, "移動時記住品名").on_hover_text("移到可扣或不可扣時，把品名記在這家客戶底下，下次直接套用").changed() {
                 self.cfg.save();
             }
-            if ui.checkbox(&mut self.cfg.also_combined, "另外匯出一個合併檔").on_hover_text("可扣、不可扣、人工判斷三個檔一定會匯出；勾了再多一個三類合在一起的檔").changed() {
+            if ui.checkbox(&mut self.cfg.also_combined, "另外匯出一個合併檔").on_hover_text("可扣、不可扣、人工判斷三個檔一定會匯出；勾了再多一個三類合在一起的檔").changed()
+            {
                 self.cfg.save();
             }
         });
@@ -1310,12 +1602,13 @@ impl App {
                 let vals_cat = || colfilter::count(inc.iter().map(|&i| finals[i].cat.label().to_string()));
                 let vals_nat = || colfilter::count(inc.iter().map(|&i| finals[i].nature.label().to_string()));
                 let vals_note = || colfilter::count(inc.iter().map(|&i| colfilter::reason_kind(&l.judges[i].reason)));
+                let vals_item = || colfilter::item_names(inc.iter().map(|&i| &l.ds.invoices[i]));
                 let cols: [(&'static str, Option<&dyn Fn() -> Vec<(String, usize)>>); 9] = [
                     ("發票號碼", None),
                     ("判斷", Some(&vals_cat)),
                     ("日期", Some(&vals_date)),
                     ("賣方", Some(&vals_seller)),
-                    ("品名", None),
+                    ("品名", Some(&vals_item)),
                     ("銷售額", None),
                     ("稅額", None),
                     ("性質", Some(&vals_nat)),
@@ -1352,14 +1645,7 @@ impl App {
                     });
                     row.col(|ui| {
                         // the item that decided the invoice, when there is one; else the first real item
-                        let first = j
-                            .deciding
-                            .first()
-                            .and_then(|&k| v.lines.get(k))
-                            .or_else(|| v.lines.iter().find(|x| x.amount > 0.0))
-                            .or(v.lines.first())
-                            .map(|x| x.name.as_str())
-                            .unwrap_or("");
+                        let first = j.deciding.first().and_then(|&k| v.lines.get(k)).or_else(|| v.lines.iter().find(|x| x.amount > 0.0)).or(v.lines.first()).map(|x| x.name.as_str()).unwrap_or("");
                         if v.lines.len() > 1 {
                             ui.add(egui::Label::new(format!("{first}　等 {} 項", v.lines.len())).truncate()).on_hover_text(v.lines.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("\n"));
                         } else {
@@ -1463,10 +1749,21 @@ impl App {
         }
     }
 
+    fn clear_purchase_filters(&mut self) {
+        self.pcf.clear();
+        self.p_part = None;
+        self.p_search.clear();
+        self.p_note.clear();
+        self.p_moved_only = false;
+        self.p_manual_line = false;
+    }
+
     fn purchase_detail(&mut self, ui: &mut Ui, i: usize) {
         let dark = style::is_dark(ui);
         let Some(l) = &self.purchase_ds else { return };
-        let Some(f) = self.finals.get(i).cloned() else { return };
+        let Some(f) = self.finals.get(i).cloned() else {
+            return;
+        };
         let v = &l.ds.invoices[i];
         let j = &l.judges[i];
         let mut set_cat = None;
@@ -1529,8 +1826,7 @@ impl App {
                 if f.moved && ui.button(format!("{} 恢復規則判斷", ic::ARROW_COUNTER_CLOCKWISE)).clicked() {
                     reset = true;
                 }
-                if f.cat != Cat::Manual
-                    && ui.button(format!("{} 記住品名…", ic::BRAIN)).on_hover_text(format!("把這張的品名記成「{}」，只用在這家客戶", f.cat.label())).clicked()
+                if f.cat != Cat::Manual && ui.button(format!("{} 記住品名…", ic::BRAIN)).on_hover_text(format!("把這張的品名記成「{}」，只用在這家客戶", f.cat.label())).clicked()
                 {
                     remember = true;
                 }
@@ -1542,7 +1838,15 @@ impl App {
             ui.separator();
             // only an invoice with several items needs the deciding ones pointed out
             let deciding: &[usize] = if v.lines.len() > 1 { &j.deciding } else { &[] };
-            ui.label(RichText::new(if deciding.is_empty() { format!("明細 {} 項", v.lines.len()) } else { format!("明細 {} 項，決定結果的 {} 項排在最前面", v.lines.len(), deciding.len()) }).size(12.0).weak());
+            ui.label(
+                RichText::new(if deciding.is_empty() {
+                    format!("明細 {} 項", v.lines.len())
+                } else {
+                    format!("明細 {} 項，決定結果的 {} 項排在最前面", v.lines.len(), deciding.len())
+                })
+                .size(12.0)
+                .weak(),
+            );
             // the items that decided the result first, then the rest in the file's order
             let order: Vec<usize> = deciding.iter().copied().chain((0..v.lines.len()).filter(|k| !deciding.contains(k))).collect();
             for k in order {
@@ -1636,7 +1940,9 @@ impl App {
         let file_lab = |s: usize| if s == 0 { "銷項" } else { "進項" }.to_string();
         let finals = &self.finals;
         // the invoice's category now, for 進項 issues
-        let cat_of = |s: usize, k: usize| if s == 1 { issue(&(s, k)).idx.and_then(|i| finals.get(i)).map(|f| f.cat) } else { None };
+        let cat_of = |s: usize, k: usize| {
+            if s == 1 { issue(&(s, k)).idx.and_then(|i| finals.get(i)).map(|f| f.cat) } else { None }
+        };
         let cat_lab = |s: usize, k: usize| cat_of(s, k).map(|c| c.label().to_string()).unwrap_or_default();
         let cf = &self.ccf;
         let mut rows: Vec<(usize, usize)> = all
@@ -1684,7 +1990,11 @@ impl App {
                 tick_all = Some(false);
             }
             ui.label(format!("已勾 {} 筆", ticked.len()));
-            if ui.add_enabled(!t_open.is_empty(), egui::Button::new(format!("{} 看過沒問題", ic::CHECK))).on_hover_text("這幾筆不再算在要處理的問題裡，下次匯入同一張也不會再跳出；金額變了才會").clicked() {
+            if ui
+                .add_enabled(!t_open.is_empty(), egui::Button::new(format!("{} 看過沒問題", ic::CHECK)))
+                .on_hover_text("這幾筆不再算在要處理的問題裡，下次匯入同一張也不會再跳出；金額變了才會")
+                .clicked()
+            {
                 confirm = Some((t_open.clone(), true));
             }
             if ui.add_enabled(!t_done.is_empty(), egui::Button::new("改回還沒看")).clicked() {
@@ -1840,7 +2150,9 @@ impl App {
         if let Some(c) = click {
             self.check_open = if self.check_open == Some(c) { None } else { Some(c) };
         }
-        let Some((s, k)) = self.check_open else { return };
+        let Some((s, k)) = self.check_open else {
+            return;
+        };
         let Some(l) = [self.sales_ds.as_ref(), self.purchase_ds.as_ref()][s] else {
             self.check_open = None;
             return;
@@ -1895,7 +2207,7 @@ impl App {
                 if !is.rel.is_empty() {
                     ui.label(RichText::new(if v.number.as_str() < is.number.as_str() { "缺號前一張" } else { "缺號後一張" }).weak());
                 }
-                invoice_detail(ui, v, ds_kind, &format!("chk{s}_{k}_{n}"));
+                invoice_detail(ui, v, ds_kind, &format!("chk{s}_{k}_{n}"), &|_| false);
             }
         });
         if let Some(on) = set_ok {
@@ -1971,15 +2283,11 @@ impl App {
         ui.label(RichText::new(format!("資料庫檔：{}", shown.display())).size(12.0).weak());
         let Some(db) = self.db.clone() else { return };
         ui.separator();
-        ui.add(egui::TextEdit::singleline(&mut self.db_query).hint_text(format!("{} 統編或名稱", ic::MAGNIFYING_GLASS)).desired_width(320.0));
+        ui.add(egui::TextEdit::singleline(&mut self.db_query).id_salt("db_query").hint_text(format!("{} 統編或名稱", ic::MAGNIFYING_GLASS)).desired_width(320.0));
         let q = self.db_query.trim().to_string();
         if self.db_hits.0 != q {
             // search once per new query, not every frame
-            let hits = db
-                .search(&q, 200)
-                .into_iter()
-                .map(|e| (e.id.clone(), e.name.to_string(), e.industries.iter().map(|(c, n)| format!("{c} {n}")).collect::<Vec<_>>().join("、")))
-                .collect();
+            let hits = db.search(&q, 200).into_iter().map(|e| (e.id.clone(), e.name.to_string(), e.industries.iter().map(|(c, n)| format!("{c} {n}")).collect::<Vec<_>>().join("、"))).collect();
             self.db_hits = (q.clone(), hits);
         }
         if !q.is_empty() {
@@ -2132,8 +2440,108 @@ impl App {
     }
 }
 
+/// The line that says a filter is on: what the figures are of, what is filtered, and a button
+/// that clears every filter. Returns true when it is pressed.
+fn filter_banner(ui: &mut Ui, head: &str, what: &str) -> bool {
+    let acc = style::accent(style::is_dark(ui));
+    let mut clear = false;
+    egui::Frame::new().fill(acc.gamma_multiply(0.10)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} {head}", ic::FUNNEL)).color(acc).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clear = ui.button(format!("{} 清除篩選", ic::X)).on_hover_text("顯示全部發票，上面的數字回到全部").clicked();
+                if !what.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(what).size(12.5).weak()).truncate()).on_hover_text(what);
+                }
+            });
+        });
+    });
+    ui.add_space(4.0);
+    clear
+}
+
+/// 進項 應稅未稅 by 性質 (rows) and 判斷 (columns), with counts; any cell can be pressed to filter
+/// the list to it. The 合計 row equals the 課稅別 card's 應稅未稅. 零稅率 and 免稅 get a column of
+/// their own when there are any.
+fn nature_table(ui: &mut Ui, included: &[usize], amts: &[sales::SalesCalc], finals: &[FinalRow], cf: &colfilter::ColFilters, dark: bool) -> Option<(Option<Nature>, Option<Cat>)> {
+    let mut press = None;
+    let mut cell = [[(0usize, 0i64); 4]; 4]; // [nature or 合計][cat or 合計]
+    let mut other = [(0usize, 0i64); 4]; // 零稅率 + 免稅 per nature
+    for &i in included {
+        let a = &amts[i];
+        let n = Nature::ALL.iter().position(|&x| x == finals[i].nature).unwrap_or(0);
+        let c = Cat::ALL.iter().position(|&x| x == finals[i].cat).unwrap_or(0);
+        let taxable = taxview::Part::Taxable.has(a) as usize;
+        for (r, k) in [(n, c), (n, 3), (3, c), (3, 3)] {
+            cell[r][k].0 += taxable;
+            cell[r][k].1 += a.untaxed;
+        }
+        if a.zero_rated != 0 || a.exempt != 0 {
+            for r in [n, 3] {
+                other[r].0 += 1;
+                other[r].1 += a.zero_rated + a.exempt;
+            }
+        }
+    }
+    let show_other = other[3].0 > 0;
+    let weak = ui.visuals().weak_text_color();
+    let now_n = cf.only_one("性質").map(str::to_string);
+    let now_c = cf.only_one("判斷").map(str::to_string);
+    egui::Frame::group(ui.style()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.label(RichText::new("成本、費用、固定資產的應稅未稅").strong());
+        ui.label(RichText::new("未稅＝應稅銷售額，不含稅額；零稅率、免稅另列。按一格只看那些發票。").size(12.0).color(weak));
+        ui.add_space(2.0);
+        egui::Grid::new("nature_table").num_columns(if show_other { 6 } else { 5 }).spacing([12.0, 2.0]).show(ui, |ui| {
+            ui.label("");
+            for c in Cat::ALL {
+                num_cell(ui, RichText::new(c.label()).size(12.0).color(style::cat_color(c, dark)));
+            }
+            num_cell(ui, RichText::new("合計").size(12.0).color(weak));
+            if show_other {
+                num_cell(ui, RichText::new("零稅率＋免稅").size(12.0).color(weak));
+            }
+            ui.end_row();
+            for r in 0..4 {
+                let nature = Nature::ALL.get(r).copied();
+                let name = nature.map(|n| n.label()).unwrap_or("合計");
+                ui.label(if nature.is_some() { RichText::new(name) } else { RichText::new(name).strong() });
+                for k in 0..4 {
+                    let cat = Cat::ALL.get(k).copied();
+                    let (n, v) = cell[r][k];
+                    let on = now_n.as_deref() == nature.map(|x| x.label()) && now_c.as_deref() == cat.map(|x| x.label()) && (nature.is_some() || cat.is_some());
+                    // an empty cell is a quiet dash, so the figures that exist stand out
+                    let t = if n == 0 && v == 0 {
+                        RichText::new("—").color(weak)
+                    } else {
+                        let text = format!("{}　{} 張", fmt_money(v), n);
+                        if nature.is_none() || cat.is_none() { RichText::new(text).strong() } else { RichText::new(text) }
+                    };
+                    let label = format!("{}{}", name, cat.map(|c| c.label()).unwrap_or("合計"));
+                    let resp = ui.allocate_ui_with_layout(egui::vec2(128.0, 20.0), Layout::right_to_left(Align::Center), |ui| ui.selectable_label(on, t)).inner;
+                    if style::named(resp.on_hover_text(format!("只看{}", label)), &format!("只看{label}")).clicked() {
+                        press = Some(if on { (None, None) } else { (nature, cat) });
+                    }
+                }
+                if show_other {
+                    let (n, v) = other[r];
+                    num_cell(ui, RichText::new(if n > 0 { format!("{}　{} 張", fmt_money(v), n) } else { "—".into() }).color(weak));
+                }
+                ui.end_row();
+            }
+        });
+    });
+    press
+}
+
 fn num_cell(ui: &mut Ui, t: RichText) {
-    ui.allocate_ui_with_layout(egui::vec2(100.0, 20.0), Layout::right_to_left(Align::Center), |ui| ui.label(t));
+    num_cell_w(ui, t, 100.0);
+}
+
+/// A right-aligned cell at least `min` wide, wider when the text needs it (never overlapping).
+fn num_cell_w(ui: &mut Ui, t: RichText, min: f32) {
+    let g = egui::WidgetText::from(t.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    let w = (g.size().x + 2.0).max(min);
+    ui.allocate_ui_with_layout(egui::vec2(w, 20.0), Layout::right_to_left(Align::Center), |ui| ui.label(t));
 }
 
 fn trim_num(x: f64) -> String {
@@ -2142,6 +2550,13 @@ fn trim_num(x: f64) -> String {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl App {
+    /// One frame of the whole window; tests drive it directly with made-up input.
+    pub fn frame_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         #[cfg(feature = "soak")]
         self.soak_step(&ctx);
@@ -2168,6 +2583,13 @@ impl eframe::App for App {
                 self.purchase_detail(ui, i);
             }
         });
+        let ssel = if self.tab == Tab::Sales && self.sales_ds.is_some() { self.s_selected } else { None };
+        let mut sopen = ssel.is_some();
+        egui::Panel::right("sdetail_panel").resizable(true).default_size(420.0).size_range(320.0..=720.0).show_collapsible(ui, &mut sopen, |ui| {
+            if let Some(i) = ssel {
+                self.sales_detail(ui, i);
+            }
+        });
         egui::CentralPanel::default_margins().show(ui, |ui| match self.tab {
             Tab::Sales => self.sales_tab(ui),
             Tab::Purchase => self.purchase_tab(ui),
@@ -2186,34 +2608,53 @@ impl eframe::App for App {
 }
 
 /// An invoice's header fields, the sums the checks compare, and its 明細 lines.
-fn invoice_detail(ui: &mut Ui, v: &crate::model::Invoice, kind: Kind, salt: &str) {
+fn invoice_detail(ui: &mut Ui, v: &crate::model::Invoice, kind: Kind, salt: &str, mark: &dyn Fn(&str) -> bool) {
     let b2c = crate::tin::is_b2c_buyer(&v.buyer_id);
+    // two pairs to a row when there is room, else one, so a narrow pane doesn't widen itself
+    let two = ui.available_width() > 600.0;
     egui::Grid::new(format!("{salt}_head")).num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
         let kv = |ui: &mut Ui, k: &str, val: String| {
             ui.label(RichText::new(k).weak());
             ui.label(val);
+            if !two {
+                ui.end_row();
+            }
         };
         kv(ui, "發票號碼", v.number.clone());
         kv(ui, "狀態", v.status.clone());
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "日期", v.date.clone());
         kv(ui, "買受人註記", v.buyer_mark.clone());
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "買方", format!("{} {}", v.buyer_id, v.buyer_name));
         kv(ui, "賣方", format!("{} {}", v.seller_id, v.seller_name));
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "應稅銷售額", fmt_money(v.taxable));
         kv(ui, "零稅 / 免稅", format!("{} / {}", fmt_money(v.zero_rated), fmt_money(v.exempt)));
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "銷售額合計", fmt_money(v.sales_total));
         kv(ui, "應稅+零稅+免稅", fmt_money(v.taxable + v.zero_rated + v.exempt));
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "營業稅", fmt_money(v.tax));
         kv(ui, "應稅×5%", if b2c && kind == Kind::Sales { "B2C 含稅，不比對".into() } else { fmt_money(crate::model::round_div(v.taxable * 5, 100)) });
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
         kv(ui, "總計", fmt_money(v.total));
         kv(ui, "銷售額+稅額", fmt_money(v.sales_total + v.tax));
-        ui.end_row();
+        if two {
+            ui.end_row();
+        }
     });
     if v.lines.is_empty() {
         ui.label(RichText::new("沒有明細").weak());
@@ -2221,22 +2662,45 @@ fn invoice_detail(ui: &mut Ui, v: &crate::model::Invoice, kind: Kind, salt: &str
     }
     ui.add_space(4.0);
     let mut run = 0.0;
-    egui::Grid::new(format!("{salt}_lines")).striped(true).num_columns(6).spacing([14.0, 3.0]).show(ui, |ui| {
-        for h in ["#", "品名", "數量", "單價", "金額", "累計"] {
+    let acc = style::accent(style::is_dark(ui));
+    let any_unit = v.lines.iter().any(|x| !x.unit.trim().is_empty());
+    let any_note = v.lines.iter().any(|x| !x.note.trim().is_empty());
+    let any_mark = v.lines.iter().any(|x| mark(&x.name));
+    egui::Grid::new(format!("{salt}_lines")).striped(true).num_columns(8).spacing([12.0, 3.0]).show(ui, |ui| {
+        let mut heads = vec!["#", "品名", "數量"];
+        if any_unit {
+            heads.push("單位");
+        }
+        heads.extend(["單價", "金額", "累計"]);
+        if any_note {
+            heads.push("備註");
+        }
+        for h in heads {
             ui.label(RichText::new(h).strong());
         }
         ui.end_row();
         for (n, x) in v.lines.iter().enumerate() {
             run += x.amount;
-            ui.label((n + 1).to_string());
-            ui.label(colfilter::short(&x.name, 40)).on_hover_text(&x.name);
+            let hit = mark(&x.name);
+            ui.label(if hit { RichText::new(format!("{} {}", ic::ARROW_RIGHT, n + 1)).color(acc).strong() } else { RichText::new((n + 1).to_string()) });
+            let name = RichText::new(colfilter::short(&x.name, 40));
+            ui.label(if hit { name.color(acc).strong() } else { name }).on_hover_text(&x.name);
             ui.label(trim_num(x.qty));
+            if any_unit {
+                ui.label(&x.unit);
+            }
             ui.label(trim_num(x.price));
             ui.label(trim_num(x.amount));
             ui.label(trim_num(run));
+            if any_note {
+                ui.label(colfilter::short(&x.note, 24)).on_hover_text(&x.note);
+            }
             ui.end_row();
         }
     });
+    if any_mark {
+        ui.label(RichText::new(format!("{} 標出的是對到篩選或搜尋的品項", ic::ARROW_RIGHT)).size(12.0).color(acc));
+    }
     ui.label(RichText::new(format!("明細加總 {}，銷售額合計 {}，總計 {}", trim_num(run), fmt_money(v.sales_total), fmt_money(v.total))).weak());
 }
 

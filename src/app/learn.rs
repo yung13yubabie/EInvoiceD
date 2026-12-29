@@ -390,7 +390,7 @@ impl App {
             let mut delete: Option<usize> = None;
             let mut undo = false;
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.ui_learn.search).desired_width(200.0).hint_text(format!("{} 搜尋品名", ic::MAGNIFYING_GLASS)));
+                ui.add(egui::TextEdit::singleline(&mut self.ui_learn.search).id_salt("learn_search").desired_width(200.0).hint_text(format!("{} 搜尋品名", ic::MAGNIFYING_GLASS)));
                 for (lab, v) in [("全部", None), ("可扣", Some(Cat::Yes)), ("不可扣", Some(Cat::No))] {
                     if ui.selectable_label(self.ui_learn.only == v, lab).clicked() {
                         self.ui_learn.only = v;

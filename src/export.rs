@@ -2,7 +2,7 @@
 
 use crate::classify::{Cat, Judge, Nature};
 use crate::model::*;
-use crate::sales::{SalesReport, Totals};
+use crate::sales::{SalesReport, Totals, kind_label};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook, Worksheet, XlsxError};
 use std::path::{Path, PathBuf};
 
@@ -52,14 +52,7 @@ fn put(ws: &mut Worksheet, f: &Fmt, r: u32, c: u16, header: &str, v: &str) -> Re
 }
 
 /// Writes one sheet: the original columns, then `extra` columns.
-fn write_sheet(
-    ws: &mut Worksheet,
-    f: &Fmt,
-    sheet: &Sheet,
-    rows: &[usize],
-    extra_heads: &[&str],
-    mut extra: impl FnMut(usize) -> Vec<Cell>,
-) -> Result<(), XlsxError> {
+fn write_sheet(ws: &mut Worksheet, f: &Fmt, sheet: &Sheet, rows: &[usize], extra_heads: &[&str], mut extra: impl FnMut(usize) -> Vec<Cell>) -> Result<(), XlsxError> {
     let mut original: Vec<String> = sheet.headers.clone();
     while original.last().is_some_and(|h| h.trim().is_empty()) {
         original.pop();
@@ -122,9 +115,17 @@ pub fn temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.寫入中"))
 }
 
+/// Where the old copy waits while the new one goes in. A .舊檔 left by an earlier run (a crash, a
+/// failed put-back) is never overwritten: the next free name is used.
 fn old_path(target: &Path) -> PathBuf {
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    target.with_file_name(format!("{name}.舊檔"))
+    let mut p = target.with_file_name(format!("{name}.舊檔"));
+    let mut k = 2;
+    while p.exists() {
+        p = target.with_file_name(format!("{name}.舊檔{k}"));
+        k += 1;
+    }
+    p
 }
 
 /// Removes the temporary files of a batch that will not be used.
@@ -158,37 +159,54 @@ pub fn swap_in(pairs: &[(PathBuf, PathBuf)], app: &str) -> Result<(), String> {
 
 fn swap_in_with(pairs: &[(PathBuf, PathBuf)], app: &str, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
     let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::new();
-    let undo = |done: &[(&Path, Option<PathBuf>)]| {
+    let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // puts the old copies back; returns the ones that could not be (old copy, its real name)
+    let undo = |done: &[(&Path, Option<PathBuf>)]| -> Vec<(String, String)> {
+        let mut stuck = Vec::new();
         for (t, old) in done.iter().rev() {
-            let _ = std::fs::remove_file(t);
             if let Some(o) = old {
-                let _ = rename(o, t);
+                let _ = std::fs::remove_file(t);
+                if rename(o, t).is_err() {
+                    stuck.push((file(o), file(t)));
+                }
+            } else {
+                let _ = std::fs::remove_file(t);
             }
+        }
+        stuck
+    };
+    let fail = |target: &Path, stuck: Vec<(String, String)>| {
+        let name = file(target);
+        let head = format!("「{name}」存不進去，可能正開在 {app} 裡。請先在 {app} 關掉它再匯出一次");
+        if stuck.is_empty() {
+            format!("{head}（這次沒有改動任何檔案）")
+        } else {
+            let list: Vec<String> = stuck.iter().map(|(o, t)| format!("「{o}」改回「{t}」")).collect();
+            format!("{head}。另外有舊檔沒能改回原名，原來的內容都還在：請把{}", list.join("、"))
         }
     };
     for (tmp, target) in pairs {
-        let fail = |target: &Path| {
-            let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            format!("「{name}」存不進去，可能正開在 {app} 裡。請先在 {app} 關掉它再匯出一次（這次沒有改動任何檔案）")
-        };
         let old = if target.exists() {
             let o = old_path(target);
             if rename(target, &o).is_err() {
-                undo(&done);
+                let stuck = undo(&done);
                 drop_temps(pairs);
-                return Err(fail(target));
+                return Err(fail(target, stuck));
             }
             Some(o)
         } else {
             None
         };
         if rename(tmp, target).is_err() {
+            let mut stuck = Vec::new();
             if let Some(o) = &old {
-                let _ = rename(o, target);
+                if rename(o, target).is_err() {
+                    stuck.push((file(o), file(target)));
+                }
             }
-            undo(&done);
+            stuck.extend(undo(&done));
             drop_temps(pairs);
-            return Err(fail(target));
+            return Err(fail(target, stuck));
         }
         done.push((target.as_path(), old));
     }
@@ -214,10 +232,31 @@ fn t(s: impl Into<String>) -> Cell {
 }
 
 fn totals_rows(ws: &mut Worksheet, f: &Fmt, r: &mut u32, label: &str, x: &Totals) -> Result<(), XlsxError> {
-    ws.write_string(*r, 0, label)?;
-    ws.write_number(*r, 1, x.count as f64)?;
-    for (c, v) in [x.untaxed, x.zero_rated, x.exempt, x.sales(), x.tax, x.total].into_iter().enumerate() {
-        ws.write_number_with_format(*r, (c + 2) as u16, v as f64, &f.money)?;
+    // 小計 and 合計 rows in bold
+    let bold = label.contains("計");
+    if bold {
+        ws.write_string_with_format(*r, 0, label, &f.bold)?;
+    } else {
+        ws.write_string(*r, 0, label)?;
+    }
+    let cells = [
+        (x.count as i64, false),
+        (x.taxable_count as i64, false),
+        (x.untaxed, true),
+        (x.tax, true),
+        (x.total, true),
+        (x.zero_count as i64, false),
+        (x.zero_rated, true),
+        (x.exempt_count as i64, false),
+        (x.exempt, true),
+        (x.grand(), true),
+    ];
+    for (c, (v, money)) in cells.into_iter().enumerate() {
+        if money {
+            ws.write_number_with_format(*r, (c + 1) as u16, v as f64, if bold { &f.bold_money } else { &f.money })?;
+        } else {
+            ws.write_number(*r, (c + 1) as u16, v as f64)?;
+        }
     }
     *r += 1;
     Ok(())
@@ -231,20 +270,35 @@ pub fn export_sales(path: &Path, ds: &Dataset, rep: &SalesReport, subject: &str)
     let by_row: std::collections::HashMap<usize, usize> = ds.invoices.iter().enumerate().map(|(i, v)| (v.row, i)).collect();
     {
         let ws = wb.add_worksheet().set_name(sheet_name(&ds.head, "發票")).map_err(e)?;
-        let extra = ["計入申報", "買方類型", "申報期", "計算未稅", "計算稅額", "計算含稅", "備註"];
+        let extra = ["計入申報", "買方類型", "申報期", "課稅別判斷", "應稅未稅", "稅額", "應稅含稅", "零稅率", "免稅", "全部合計", "備註"];
         write_sheet(ws, &f, &ds.head, &all, &extra, |src| {
-            let Some(&i) = by_row.get(&src) else { return vec![] };
+            let Some(&i) = by_row.get(&src) else {
+                return vec![];
+            };
             let (v, c) = (&ds.invoices[i], &rep.calcs[i]);
             if !c.included {
-                return vec![t("不計入"), t(""), t(""), t(""), t(""), t(""), t(c.reason.clone())];
+                let mut out = vec![t("不計入")];
+                out.extend((0..9).map(|_| t("")));
+                out.push(t(c.reason.clone()));
+                return out;
             }
             vec![
                 t("計入"),
-                t(if c.b2c { "B2C" } else { "一般統編" }),
+                t(if c.b2c {
+                    "B2C"
+                } else if c.odd_buyer {
+                    "統編空白或不是8碼"
+                } else {
+                    "一般統編"
+                }),
                 t(period_of(&v.date).map(period_label).unwrap_or_default()),
-                Cell::Money(c.untaxed + c.zero_rated + c.exempt),
+                t(kind_label(c)),
+                Cell::Money(c.untaxed),
                 Cell::Money(c.tax),
                 Cell::Money(c.total),
+                Cell::Money(c.zero_rated),
+                Cell::Money(c.exempt),
+                Cell::Money(c.grand()),
                 t(c.reason.clone()),
             ]
         })
@@ -259,7 +313,8 @@ pub fn export_sales(path: &Path, ds: &Dataset, rep: &SalesReport, subject: &str)
         let ws = wb.add_worksheet().set_name("彙總").map_err(e)?;
         ws.write_string_with_format(0, 0, &format!("銷項彙總　主體 {subject}　來源 {}", ds.file_name), &f.bold).map_err(e)?;
         ws.write_string(1, 0, "只計「開立已確認」；買方統編為 0 或空白的 B2C 發票，含稅金額 ÷1.05 算未稅、÷1.05×0.05 算稅額，各自四捨五入到整數。").map_err(e)?;
-        let heads = ["項目", "張數", "應稅未稅", "零稅", "免稅", "銷售額合計", "稅額", "含稅合計"];
+        ws.write_string(1, 0, "應稅未稅＋稅額＝應稅含稅；零稅率、免稅整張另計，不拆稅；全部合計＝應稅含稅＋零稅率＋免稅。混合課稅的發票同時算在應稅和零稅率／免稅的張數裡。").map_err(e)?;
+        let heads = ["項目", "張數", "應稅張數", "應稅未稅", "稅額", "應稅含稅", "零稅率張數", "零稅率", "免稅張數", "免稅", "全部合計"];
         let mut r = 3;
         for (c, h) in heads.iter().enumerate() {
             ws.write_string_with_format(r, c as u16, *h, &f.head).map_err(e)?;
@@ -277,8 +332,8 @@ pub fn export_sales(path: &Path, ds: &Dataset, rep: &SalesReport, subject: &str)
         r += 1;
         ws.write_string(r, 0, &format!("不計入 {} 張（其中作廢 {} 張），見發票頁的「計入申報」欄。", rep.excluded, rep.voided)).map_err(e)?;
         ws.set_column_width(0, 26).map_err(e)?;
-        for c in 1..8 {
-            ws.set_column_width(c, 14).map_err(e)?;
+        for c in 1..11 {
+            ws.set_column_width(c, 13).map_err(e)?;
         }
     }
     wb.save(path).map_err(|e| format!("存檔失敗：{e}"))
@@ -305,7 +360,9 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
     head_rows.sort_by_key(|r| (finals[by_row[r]].cat, *r));
     let extra = ["判斷結果", "備註", "成本或費用", "建議科目", "可扣稅額", "手動調整"];
     let extra_cells = |src: usize| {
-        let Some(&i) = by_row.get(&src) else { return vec![] };
+        let Some(&i) = by_row.get(&src) else {
+            return vec![];
+        };
         let fi = &finals[i];
         let reason = if fi.moved {
             if fi.note.is_empty() { format!("手動改為{}（規則原本：{}，{}）", fi.cat.label(), fi.judge.cat.label(), fi.judge.reason) } else { fi.note.clone() }
@@ -338,14 +395,11 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
         }
         let ws = wb.add_worksheet().set_name(sheet_name(&ds.detail, "明細")).map_err(e)?;
         write_sheet(ws, &f, &ds.detail, &rows, &["發票判斷", "品項判斷", "備註", "品項性質"], |src| {
-            let Some(&(i, k)) = line_of.get(&src) else { return vec![] };
+            let Some(&(i, k)) = line_of.get(&src) else {
+                return vec![];
+            };
             let lj = &finals[i].judge.lines[k];
-            vec![
-                t(finals[i].cat.label()),
-                t(lj.cat.map(|c| c.label()).unwrap_or("—")),
-                t(lj.reason.clone()),
-                t(if lj.cat.is_some() { lj.nature.label() } else { "" }),
-            ]
+            vec![t(finals[i].cat.label()), t(lj.cat.map(|c| c.label()).unwrap_or("—")), t(lj.reason.clone()), t(if lj.cat.is_some() { lj.nature.label() } else { "" })]
         })
         .map_err(e)?;
     }
@@ -357,47 +411,80 @@ pub fn export_purchases(path: &Path, ds: &Dataset, finals: &[Final], subject: &s
         };
         ws.write_string_with_format(0, 0, &title, &f.bold).map_err(e)?;
         ws.write_string(1, 0, "一張發票只要有一個品項不可扣，整張不可扣；品名模糊時查賣方的營業項目，趨近不可扣的歸不可扣。").map_err(e)?;
-        for (c, h) in ["分類", "張數", "銷售額", "稅額", "總計"].iter().enumerate() {
+        ws.write_string(2, 0, "未稅＝應稅銷售額，不含稅額；零稅率、免稅另列，混合課稅的發票兩邊都算張數。").map_err(e)?;
+        let heads = ["分類", "張數", "應稅張數", "應稅未稅", "稅額", "應稅含稅", "零稅率張數", "零稅率", "免稅張數", "免稅", "全部合計"];
+        for (c, h) in heads.iter().enumerate() {
             ws.write_string_with_format(3, c as u16, *h, &f.head).map_err(e)?;
         }
+        let amts: Vec<crate::sales::SalesCalc> = ds.invoices.iter().map(crate::sales::purchase_amounts).collect();
         let mut r = 4;
-        let mut sum = (0usize, 0i64, 0i64, 0i64);
+        let mut sum = Totals::default();
         for cat in Cat::ALL {
             if only.is_some_and(|c| c != cat) {
                 continue;
             }
-            let (mut n, mut s, mut tx, mut tot) = (0, 0, 0, 0);
-            for (i, v) in ds.invoices.iter().enumerate() {
+            let mut x = Totals::default();
+            for (i, a) in amts.iter().enumerate() {
                 if finals[i].judge.included && finals[i].cat == cat {
-                    n += 1;
-                    s += v.sales_total;
-                    tx += v.tax;
-                    tot += v.total;
+                    x.add(a);
+                    sum.add(a);
                 }
             }
-            ws.write_string(r, 0, cat.label()).map_err(e)?;
-            ws.write_number(r, 1, n as f64).map_err(e)?;
-            for (c, x) in [s, tx, tot].into_iter().enumerate() {
-                ws.write_number_with_format(r, (c + 2) as u16, x as f64, &f.money).map_err(e)?;
+            totals_rows(ws, &f, &mut r, cat.label(), &x).map_err(e)?;
+        }
+        if only.is_none() {
+            totals_rows(ws, &f, &mut r, "合計", &sum).map_err(e)?;
+        }
+        // 成本 / 費用 / 固定資產 by class: 應稅未稅 and counts
+        r += 1;
+        ws.write_string_with_format(r, 0, "成本、費用、固定資產的應稅未稅", &f.bold).map_err(e)?;
+        r += 1;
+        let cats: Vec<Cat> = Cat::ALL.into_iter().filter(|c| only.is_none_or(|o| o == *c)).collect();
+        ws.write_string_with_format(r, 0, "性質", &f.head).map_err(e)?;
+        let mut col = 1u16;
+        for c in &cats {
+            ws.write_string_with_format(r, col, &format!("{}張數", c.label()), &f.head).map_err(e)?;
+            ws.write_string_with_format(r, col + 1, &format!("{}未稅", c.label()), &f.head).map_err(e)?;
+            col += 2;
+        }
+        ws.write_string_with_format(r, col, "張數", &f.head).map_err(e)?;
+        ws.write_string_with_format(r, col + 1, "應稅未稅合計", &f.head).map_err(e)?;
+        ws.write_string_with_format(r, col + 2, "零稅率＋免稅", &f.head).map_err(e)?;
+        r += 1;
+        for n in Nature::ALL.iter().map(Some).chain(std::iter::once(None)) {
+            ws.write_string(r, 0, n.map(|n| n.label()).unwrap_or("合計")).map_err(e)?;
+            let mut col = 1u16;
+            let (mut tn, mut tv, mut other) = (0usize, 0i64, 0i64);
+            for c in &cats {
+                let (mut k, mut v) = (0usize, 0i64);
+                for (i, a) in amts.iter().enumerate() {
+                    if finals[i].judge.included && finals[i].cat == *c && n.is_none_or(|n| finals[i].nature == *n) {
+                        k += a.has_taxable() as usize;
+                        v += a.untaxed;
+                        other += a.zero_rated + a.exempt;
+                    }
+                }
+                ws.write_number(r, col, k as f64).map_err(e)?;
+                ws.write_number_with_format(r, col + 1, v as f64, &f.money).map_err(e)?;
+                tn += k;
+                tv += v;
+                col += 2;
             }
-            sum = (sum.0 + n, sum.1 + s, sum.2 + tx, sum.3 + tot);
+            ws.write_number(r, col, tn as f64).map_err(e)?;
+            ws.write_number_with_format(r, col + 1, tv as f64, &f.money).map_err(e)?;
+            ws.write_number_with_format(r, col + 2, other as f64, &f.money).map_err(e)?;
             r += 1;
         }
         if only.is_none() {
-            ws.write_string_with_format(r, 0, "合計", &f.bold).map_err(e)?;
-            ws.write_number(r, 1, sum.0 as f64).map_err(e)?;
-            for (c, x) in [sum.1, sum.2, sum.3].into_iter().enumerate() {
-                ws.write_number_with_format(r, (c + 2) as u16, x as f64, &f.bold_money).map_err(e)?;
-            }
-            r += 2;
+            r += 1;
             let out = ds.invoices.iter().enumerate().filter(|(i, _)| !finals[*i].judge.included).count();
             if out > 0 {
                 ws.write_string(r, 0, &format!("另有 {out} 張不是主體的或不是開立已確認，沒有列入（見「未列入」頁）。")).map_err(e)?;
             }
         }
         ws.set_column_width(0, 16).map_err(e)?;
-        for c in 1..5 {
-            ws.set_column_width(c, 14).map_err(e)?;
+        for c in 1..11 {
+            ws.set_column_width(c, 13).map_err(e)?;
         }
     }
     if only.is_none() {
@@ -453,7 +540,7 @@ mod swap_tests {
             let (dir, pairs) = setup(&format!("lock{locked_step}"));
             let blocked = pairs[1].1.clone();
             let r = swap_in_with(&pairs, "Excel", |a, b| {
-                let hit = if locked_step == 0 { a == blocked.as_path() } else { b == blocked.as_path() && a != old_path(&blocked).as_path() };
+                let hit = if locked_step == 0 { a == blocked.as_path() } else { b == blocked.as_path() && !a.to_string_lossy().ends_with(".舊檔") };
                 if hit { Err(std::io::Error::other("locked")) } else { std::fs::rename(a, b) }
             });
             let e = r.unwrap_err();
@@ -464,6 +551,40 @@ mod swap_tests {
             assert_eq!(names(&dir).len(), 3, "leftovers {:?}", names(&dir));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn leftover_old_copy_is_kept() {
+        let (dir, pairs) = setup("leftover");
+        // a .舊檔 from an earlier crash holds something the user may need
+        let left = dir.join("a_可扣.xlsx.舊檔");
+        std::fs::write(&left, "from before").unwrap();
+        swap_in(&pairs, "Excel").unwrap();
+        assert_eq!(std::fs::read_to_string(&left).unwrap(), "from before");
+        assert_eq!(std::fs::read_to_string(&pairs[0].1).unwrap(), "new");
+        assert_eq!(names(&dir).len(), 4, "{:?}", names(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_put_back_names_the_old_copy() {
+        let (dir, pairs) = setup("stuck");
+        let blocked = pairs[1].1.clone();
+        let first = pairs[0].1.clone();
+        // the second can't be replaced, and the first one's old copy can't be put back either
+        let r = swap_in_with(&pairs, "Excel", |a, b| {
+            if b == blocked.as_path() && !a.to_string_lossy().ends_with(".舊檔") {
+                return Err(std::io::Error::other("locked"));
+            }
+            if b == first.as_path() && a.to_string_lossy().ends_with(".舊檔") {
+                return Err(std::io::Error::other("locked"));
+            }
+            std::fs::rename(a, b)
+        });
+        let e = r.unwrap_err();
+        assert!(e.contains("a_可扣.xlsx.舊檔") && e.contains("改回「a_可扣.xlsx」") && !e.contains("沒有改動任何檔案"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join("a_可扣.xlsx.舊檔")).unwrap(), "old");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

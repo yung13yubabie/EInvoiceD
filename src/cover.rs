@@ -13,15 +13,14 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Client {
-    pub id: String,        // 統一編號
-    pub short: String,     // 簡稱
-    pub code: String,      // 代號（客戶編號）
-    pub name: String,      // 營業人名稱 as the invoices show it
+    pub id: String,    // 統一編號
+    pub short: String, // 簡稱
+    pub code: String,  // 代號（客戶編號）
+    pub name: String,  // 營業人名稱 as the invoices show it
     /// v0.5.0 kept 自繳、403直扣法 … here; they now belong in 備註 (moved on load)
     #[serde(skip_serializing)]
     pub tags: Vec<String>,
     pub note: String, // 備註, e.g. 自繳、403直扣法
-
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -152,9 +151,7 @@ pub fn suggest_short(name: &str) -> String {
 pub fn name_in_data(id: &str, sales: Option<&Dataset>, purchase: Option<&Dataset>) -> String {
     let real = |s: &str| !s.trim().is_empty() && !s.trim().chars().all(|c| c.is_ascii_digit());
     let from_sales = sales.and_then(|d| d.invoices.iter().find(|v| v.seller_id.trim() == id && real(&v.seller_name)).map(|v| v.seller_name.trim().to_string()));
-    from_sales
-        .or_else(|| purchase.and_then(|d| d.invoices.iter().find(|v| v.buyer_id.trim() == id && real(&v.buyer_name)).map(|v| v.buyer_name.trim().to_string())))
-        .unwrap_or_default()
+    from_sales.or_else(|| purchase.and_then(|d| d.invoices.iter().find(|v| v.buyer_id.trim() == id && real(&v.buyer_name)).map(|v| v.buyer_name.trim().to_string()))).unwrap_or_default()
 }
 
 /// A run of invoice numbers in one 字軌, e.g. AB 12345600 to 12345699.
@@ -181,7 +178,7 @@ pub fn used_ranges(ds: &Dataset, period: (i32, u32)) -> Vec<Range> {
             continue;
         }
         let n = v.number.trim();
-        if n.len() == 10 && n[..2].chars().all(|c| c.is_ascii_uppercase()) {
+        if n.len() == 10 && n.is_ascii() && n[..2].chars().all(|c| c.is_ascii_uppercase()) {
             if let Ok(x) = n[2..].parse::<u64>() {
                 by.entry(n[..2].to_string()).or_default().push(x);
             }
@@ -221,10 +218,32 @@ pub fn blank_after(used: &[Range]) -> Vec<Range> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sums {
+    /// 應稅: invoices with an 應稅 part, 未稅, 稅額, 含稅
     pub count: usize,
     pub untaxed: i64,
     pub tax: i64,
     pub total: i64,
+    /// 零稅率 and 免稅, each with the invoices that have it (covers saved before v0.9.0 hold 0)
+    pub zero_count: usize,
+    pub zero: i64,
+    pub exempt_count: usize,
+    pub exempt: i64,
+}
+
+impl Sums {
+    pub fn add(&mut self, c: &crate::sales::SalesCalc) {
+        self.count += c.has_taxable() as usize;
+        self.untaxed += c.untaxed;
+        self.tax += c.tax;
+        self.total += c.total;
+        self.zero_count += (c.zero_rated != 0) as usize;
+        self.zero += c.zero_rated;
+        self.exempt_count += (c.exempt != 0) as usize;
+        self.exempt += c.exempt;
+    }
+    pub fn from_totals(t: &crate::sales::Totals) -> Sums {
+        Sums { count: t.taxable_count, untaxed: t.untaxed, tax: t.tax, total: t.total, zero_count: t.zero_count, zero: t.zero_rated, exempt_count: t.exempt_count, exempt: t.exempt }
+    }
 }
 
 /// One client's cover for one 申報期.
@@ -271,7 +290,7 @@ pub fn build_entry(id: &str, sales: Option<(&Dataset, &SalesReport)>, purchase: 
     if let Some((ds, rep)) = sales {
         e.has_sales = true;
         if let Some(t) = rep.periods.get(&e.period) {
-            e.sales = Sums { count: t.all.count, untaxed: t.all.sales(), tax: t.all.tax, total: t.all.total };
+            e.sales = Sums::from_totals(&t.all);
         }
         e.sales_voided = ds.invoices.iter().filter(|v| period_of(&v.date) == Some(e.period) && v.status.contains("作廢")).count();
         e.used = used_ranges(ds, e.period);
@@ -289,10 +308,7 @@ pub fn build_entry(id: &str, sales: Option<(&Dataset, &SalesReport)>, purchase: 
                 }
                 None => continue,
             };
-            s.count += 1;
-            s.untaxed += v.sales_total;
-            s.tax += v.tax;
-            s.total += v.total;
+            s.add(&crate::sales::purchase_amounts(v));
         }
     }
     Some(e)
@@ -375,6 +391,7 @@ mod tests {
     }
     #[test]
     fn broken_list_is_kept_aside() {
+        let _g = crate::config::TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("eid_cover_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

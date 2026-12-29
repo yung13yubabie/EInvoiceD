@@ -13,6 +13,11 @@ def wb_out(path, heads, details):
     wb.save(path)
 def head(no, mark, fmt, status, date, bid, bname, sid, sname, sales, tax, carrier=None):
     return [no, mark, fmt, status, date, bid, bname, sid, sname, date[:10], sales, sales, 0, 0, tax, sales+tax, '應稅', 0, carrier, None, None, None, date, date, 'F0401', '00000000', '範例加值中心']
+def head_kind(no, date, bid, bname, sid, sname, taxable, zero, exempt, tax, kind, fmt='35'):
+    """One invoice with its 課稅別 and the 應稅 / 零稅 / 免稅 parts."""
+    sales = taxable + zero + exempt
+    return [no, None, fmt, '開立已確認', date, bid, bname, sid, sname, date[:10], sales, taxable, zero, exempt, tax, sales + tax, kind, 0, None, None, None, None, date, date, 'F0401', '00000000', '範例加值中心']
+MIX = '混合應稅與免稅或零稅率'
 out = sys.argv[1]
 # 銷項
 heads, det = [], []
@@ -31,6 +36,17 @@ for i in range(40):
         tax = round(amt * 0.05)
         heads.append(head(f'XY{n:08d}', None, '35', status, date, bid, bname, SUBJ, SUBJ_NAME, amt, tax))
         det.append([f'XY{n:08d}', date, '1', '保全服務費', 1, None, amt, amt, '115.11', None])
+# 課稅別: 免稅、零稅率、混合, a blank buyer 統編 and a B2C 混合 invoice
+for no, date, bid, bname, tx, zero, ex, tax, kind, lines in [
+    ('XY00100043', '2026-12-23 11:00:00', '99990009', '範例社區管理委員會', 0, 0, 30000, 0, '免稅', [('代收代付管理費', 30000)]),
+    ('XY00100044', '2026-12-23 11:00:00', '99990015', '範例資訊股份有限公司', 0, 50000, 0, 0, '零稅率', [('境外系統維護服務', 50000)]),
+    ('XY00100045', '2026-12-24 11:00:00', '99990010', '範例建設股份有限公司', 20000, 0, 5000, 1000, MIX, [('保全服務費', 20000), ('代收代付清潔費', 5000)]),
+    ('XY00100046', '2026-12-24 11:00:00', '', '範例個人', 10500, 0, 0, 0, '應稅', [('保全服務費', 10500)]),
+    ('XY00100047', '2026-12-25 11:00:00', '0000000000', '某某社區管理委員會', 10500, 0, 2000, 0, MIX, [('保全服務費', 10500), ('代收代付管理費', 2000)]),
+]:
+    heads.append(head_kind(no, date, bid, bname, SUBJ, SUBJ_NAME, tx, zero, ex, tax, kind))
+    for j, (nm, amt) in enumerate(lines, 1):
+        det.append([no, date, j, nm, 1, None, amt, amt, None, None])
 wb_out(f'{out}/{SUBJ}_銷項_20261221000000.xlsx', heads, det)
 # 進項
 heads, det = [], []
@@ -57,6 +73,15 @@ for i in range(30):
     heads.append(head(f'ZZ{k:08d}', mark, '25', '開立已確認', date, SUBJ, SUBJ_NAME, sid, sname, sales, tax))
     for j, (nm, q, p) in enumerate(lines, 1):
         det.append([f'ZZ{k:08d}', date, j, nm, q, None, p, round(q * p), None, None])
+# 課稅別: 免稅、混合、零稅率
+for no, date, sid, sname, tx, zero, ex, tax, kind, lines in [
+    ('ZZ00500031', '2026-12-13 11:00:00', '99990057', '範例農產行', 0, 0, 1200, 0, '免稅', [('蔬菜', 1200)]),
+    ('ZZ00500032', '2026-12-14 11:00:00', '99990063', '範例文具郵務行', 1000, 0, 300, 50, MIX, [('影印紙', 1050), ('郵資', 300)]),
+    ('ZZ00500033', '2026-12-15 11:00:00', '99990068', '範例國際物流股份有限公司', 0, 8000, 0, 0, '零稅率', [('國際運費', 8000)]),
+]:
+    heads.append(head_kind(no, date, SUBJ, SUBJ_NAME, sid, sname, tx, zero, ex, tax, kind, '25'))
+    for j, (nm, amt) in enumerate(lines, 1):
+        det.append([no, date, j, nm, 1, None, amt, amt, None, None])
 wb_out(f'{out}/{SUBJ}_進項_20261221000000.xlsx', heads, det)
 print('ok')
 # 範例統編資料庫 CSV (假資料，格式同全國營業(稅籍)登記資料集)
